@@ -46,7 +46,7 @@ Examples:
 ```bash
 catchup "github-mcp-server"
 catchup "github-mcp-server" 10
-catchup "OAuth broker work" 14 -o ~/catchup-oauth.md
+catchup "MCP tool annotations" 14 -o ~/catchup-mcp.md
 ```
 
 ## Model Selection
