@@ -11,7 +11,7 @@ export GONOPROXY=
 export ZSH="$HOME/.oh-my-zsh"
 
 ZSH_THEME="spaceship"
-ENABLE_CORRECTION="true"
+ENABLE_CORRECTION="${ENABLE_CORRECTION:-false}"
 
 plugins=(git
          alias-finder
@@ -62,7 +62,7 @@ export JETBRAINS_LICENSE_SERVER=https://license.example.com
 [ -f ~/.zshrc.local ] && source ~/.zshrc.local
 
 # BEGIN Agency MANAGED BLOCK
-if [[ ":${PATH}:" != *":$HOME/.local/bin:"* ]]; then
-    export PATH="$HOME/.local/bin:${PATH}"
+if [[ ":${PATH}:" != *":${HOME}/.local/bin:"* ]]; then
+    export PATH="${HOME}/.local/bin:${PATH}"
 fi
 # END Agency MANAGED BLOCK
