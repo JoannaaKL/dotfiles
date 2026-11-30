@@ -477,7 +477,10 @@ enable_git_hooks(){
 
 install_neovim(){
   section "Configuring Neovim"
-  command -v nvim >/dev/null 2>&1 || { err "Neovim installation failed"; return 1; }
+  if ! command -v nvim >/dev/null 2>&1; then
+    warn "Neovim is not installed (see the package step above); skipping its config. Re-run install.sh after installing it."
+    return 0
+  fi
   if [[ ! -f "$HOME/.config/nvim/init.lua" && ! -f "$HOME/.config/nvim/init.vim" ]]; then
     mkdir -p "$HOME/.config/nvim"
     cat > "$HOME/.config/nvim/init.lua" <<'EOF'

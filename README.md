@@ -97,7 +97,7 @@ The `install.sh` script performs the following actions:
 3. **Private overlay** (optional) - Restores files from `~/.dotfiles-private/home` (owner-only: mode 600, or 700 for files that are executable in the overlay) where the target does not exist yet, skipping any path behind a symlinked directory; the overlay's `Brewfile` is installed as the last step
 4. **Symlinks** - `.tmux.conf`, `.spaceship.zsh`, `.gitmessage` and the global ignore file `.gitignore_global` (as `~/.gitignore`). Existing files are backed up. A symlink that points somewhere else, for example into another clone, is left alone; `DOTFILES_FORCE=1 ./install.sh` repoints it
 5. **Local config files** - `~/.zshrc` and `~/.gitconfig` (see [Local config and safety](#local-config-and-safety)) and a private `~/.zshrc.local` created from the template
-6. **Tools** - Neovim config, Oh My Zsh (cloned, not piped from `curl`), the Spaceship theme, and the Meslo Nerd Font on Linux workstations (macOS gets it from the Brewfile, Codespaces renders fonts in the client)
+6. **Tools** - Neovim config (a missing `nvim` only warns), Oh My Zsh (cloned, not piped from `curl`), the Spaceship theme (an incomplete directory is moved aside and the theme link is always ensured), and the Meslo Nerd Font on Linux workstations (macOS gets it from the Brewfile, Codespaces renders fonts in the client)
 7. **PR review and catchup commands** - Links `pr-review`, `pr-address-feedback`, `pr-review-loop`, `catchup` and their Copilot skills
 8. **Git hooks** - Enables `.githooks` for this clone unless `core.hooksPath` or a custom hook is already set
 
@@ -131,7 +131,8 @@ Safety nets:
   for GitHub, AWS and Slack tokens, PEM and PGP private keys, JWTs, bearer tokens, credential-like
   `key = value` assignments (quoted or not), netrc entries (also with machine, login and password
   on separate lines) and npm passwords, Entra/Azure tenant and
-  subscription IDs, hard-coded `/Users/<name>/` paths and credential file names. It prints
+  subscription IDs, hard-coded `/Users/<name>/` paths and credential file names, including ones a
+  merge commit introduces. Binary files are searched as text, so a credential cannot hide in one. It prints
   `file:line [rule]` and never the matched value, and it fails closed: exit 2 if git or the
   denylist cannot be read. Private patterns (internal hostnames) must not appear in a public
   repo, so list them one regex per line in the untracked `~/.config/dotfiles/denylist`. It is a

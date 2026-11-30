@@ -19,6 +19,8 @@
 
 set -euo pipefail
 IFS=$'\n\t'
+# Byte-wise matching: binary or invalid UTF-8 content must not break cut or grep.
+export LC_ALL=C
 
 ALLOW_MARKER="scan-secrets:allow"
 FINDINGS=0
@@ -76,11 +78,13 @@ hit_location(){
 
 # scan_rule <label> <regex> <cut fields> [git grep args...]: report file:line for every
 # match that lacks the allow marker. git grep status 1 means no match; above 1 is an error.
+# Binary files are searched as text (-a) so a credential cannot hide in one; tr drops the NUL
+# bytes that bash would otherwise warn about, and only the location is ever printed.
 scan_rule(){
-  local label="$1" regex="$2" fields="$3" flags="-nIE" out hit rc=0
+  local label="$1" regex="$2" fields="$3" flags="-naE" out hit rc=0
   shift 3
-  case "$label" in i:*) flags="-nIEi"; label="${label#i:}" ;; esac
-  out="$(git grep "$flags" -e "$regex" "$@" 2>/dev/null)" || rc=$?
+  case "$label" in i:*) flags="-naEi"; label="${label#i:}" ;; esac
+  out="$(git grep "$flags" -e "$regex" "$@" 2>/dev/null | tr -d '\0')" || rc=$?
   case "$rc" in
     0) ;;
     1) return 0 ;;
@@ -98,7 +102,7 @@ scan_rule(){
 scan_netrc_split(){
   local fields="$1" out hit content rc=0
   shift
-  out="$(git grep -nIE --all-match -e "$NETRC_MACHINE" -e "$NETRC_LOGIN" -e "$NETRC_PASSWORD" "$@" 2>/dev/null)" || rc=$?
+  out="$(git grep -naE --all-match -e "$NETRC_MACHINE" -e "$NETRC_LOGIN" -e "$NETRC_PASSWORD" "$@" 2>/dev/null | tr -d '\0')" || rc=$?
   case "$rc" in
     0) ;;
     1) return 0 ;;
@@ -198,14 +202,15 @@ scan_history(){
     if (( ${#chunk[@]} == 100 )); then scan_commit_chunk "${chunk[@]}"; chunk=(); fi
   done <<< "$commits"
   if (( ${#chunk[@]} > 0 )); then scan_commit_chunk "${chunk[@]}"; fi
-  check_paths_from git log --name-only --format= -z "${revs[@]}"
+  # -m lists a merge's own changes too, so a file added while resolving a merge is checked.
+  check_paths_from git log -m --name-only --format= -z "${revs[@]}"
 }
 
 # file_matches <regex> <file>: succeeds when a line matches and fails when none does; any
 # other grep status fails the scan.
 file_matches(){
   local rc=0
-  grep -qIE -e "$1" -- "$2" 2>/dev/null || rc=$?
+  grep -qaE -e "$1" -- "$2" 2>/dev/null || rc=$?
   case "$rc" in
     0|1) return "$rc" ;;
     *) fail_scan "grep failed on $2" ;;
@@ -216,7 +221,7 @@ file_matches(){
 scan_netrc_split_file(){
   local file="$1" out hit rc=0
   if ! file_matches "$NETRC_MACHINE" "$file" || ! file_matches "$NETRC_LOGIN" "$file"; then return 0; fi
-  out="$(grep -nIE -e "$NETRC_PASSWORD" -- "$file" 2>/dev/null)" || rc=$?
+  out="$(grep -naE -e "$NETRC_PASSWORD" -- "$file" 2>/dev/null | tr -d '\0')" || rc=$?
   case "$rc" in
     0) ;;
     1) return 0 ;;
@@ -235,10 +240,10 @@ scan_paths(){
     while IFS= read -r line; do
       label="${line%%@@*}"
       regex="${line#*@@}"
-      flags="-nIE"
-      case "$label" in i:*) flags="-nIEi"; label="${label#i:}" ;; esac
+      flags="-naE"
+      case "$label" in i:*) flags="-naEi"; label="${label#i:}" ;; esac
       rc=0
-      out="$(grep "$flags" -e "$regex" -- "$file" 2>/dev/null)" || rc=$?
+      out="$(grep "$flags" -e "$regex" -- "$file" 2>/dev/null | tr -d '\0')" || rc=$?
       case "$rc" in
         0) ;;
         1) continue ;;

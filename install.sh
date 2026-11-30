@@ -102,15 +102,25 @@ install_oh_my_zsh(){
   log "Oh My Zsh installed"
 }
 
+# The theme goes into Oh My Zsh's custom themes. A directory without the theme file (an
+# interrupted clone, or one restored from an old partial install) is moved aside, not deleted,
+# and the theme link is ensured whether or not the directory was already there.
 install_spaceship(){
   section "Setting up Spaceship theme"
-  local zsh_custom="$HOME/.oh-my-zsh/custom"
-  local theme_dir="$zsh_custom/themes/spaceship-prompt"
+  local themes_dir="$HOME/.oh-my-zsh/custom/themes"
+  local theme_dir="$themes_dir/spaceship-prompt" aside
+  if [[ -d "$theme_dir" && ! -f "$theme_dir/spaceship.zsh-theme" ]]; then
+    aside="${theme_dir}.partial.$(date +%Y%m%d%H%M%S)"
+    mv "$theme_dir" "$aside"
+    warn "Moved an incomplete Spaceship directory to $aside"
+  fi
   if [[ -d "$theme_dir" ]]; then
-    log "Spaceship theme $ALREADY_INSTALLED_MSG"; return 0; fi
-  git clone https://github.com/spaceship-prompt/spaceship-prompt.git "$theme_dir" --depth=1
-  ln -sfn "$theme_dir/spaceship.zsh-theme" "$zsh_custom/themes/spaceship.zsh-theme"
-  log "Spaceship theme installed"
+    log "Spaceship theme $ALREADY_INSTALLED_MSG"
+  else
+    git clone https://github.com/spaceship-prompt/spaceship-prompt.git "$theme_dir" --depth=1
+  fi
+  safe_link "$theme_dir/spaceship.zsh-theme" "$themes_dir/spaceship.zsh-theme"
+  log "Spaceship theme ready"
 }
 
 preflight(){
