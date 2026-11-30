@@ -91,7 +91,7 @@ safe_link(){
     fi
   elif [[ -e "$target_path" ]]; then
     backup="${target_path}.bak.$(date +%Y%m%d%H%M%S)"
-    mv "$target_path" "$backup"
+    mv "$target_path" "$backup" || { err "Could not back up $target_path; leaving it"; return 1; }
     log "Backed up $target_path -> $backup"
   fi
   mkdir -p "$(dirname "$target_path")"
@@ -152,24 +152,43 @@ has_managed_block(){
 
 # replace_managed_block <file> <block>: swap the block, keep everything else. Prints
 # "unchanged" without touching the file when the block is already current; otherwise it
-# keeps a timestamped backup first and prints "refreshed".
+# keeps a timestamped backup first and prints "refreshed". The new content is built in a copy
+# that keeps the file's mode and owner and is renamed over the original only when complete, so
+# a failing mktemp, cp or awk, or a full disk, leaves the file exactly as it was. Callers run
+# this in a command substitution, where errexit does not apply: every step is checked here.
 replace_managed_block(){
   local file="$1" block="$2" tmp backup
-  tmp="$(mktemp "${file}.XXXXXX")"
-  BLOCK="$block" awk -v begin="$WRAPPER_BEGIN" -v end="$WRAPPER_END" '
+  tmp="$(mktemp "${file}.XXXXXX")" || { err "Could not create a temporary file next to $file; leaving it unchanged"; return 1; }
+  if ! cp -p "$file" "$tmp"; then
+    rm -f "$tmp"
+    err "Could not prepare an update of $file; leaving it unchanged"
+    return 1
+  fi
+  if ! BLOCK="$block" awk -v begin="$WRAPPER_BEGIN" -v end="$WRAPPER_END" '
     $0 == begin { print ENVIRON["BLOCK"]; skipping = 1; next }
     $0 == end   { skipping = 0; next }
     !skipping   { print }
-  ' "$file" > "$tmp"
+  ' "$file" > "$tmp"; then
+    rm -f "$tmp"
+    err "Could not build the updated $file; leaving it unchanged"
+    return 1
+  fi
   if cmp -s "$tmp" "$file"; then
     rm -f "$tmp"
     printf 'unchanged'
     return 0
   fi
   backup="${file}.bak.$(date +%Y%m%d%H%M%S)"
-  cp -p "$file" "$backup"
-  cat "$tmp" > "$file"
-  rm -f "$tmp"
+  if ! cp -p "$file" "$backup"; then
+    rm -f "$tmp"
+    err "Could not back up $file; leaving it unchanged"
+    return 1
+  fi
+  if ! mv -f "$tmp" "$file"; then
+    rm -f "$tmp"
+    err "Could not replace $file (the backup is $backup)"
+    return 1
+  fi
   printf 'refreshed'
 }
 
@@ -204,7 +223,7 @@ wrap_local_file(){
 
   if [[ -L "$target" && ! -e "$target" ]]; then
     rm -f "$target"
-    write_wrapper "$target" "$kind" "$block"
+    write_wrapper "$target" "$kind" "$block" || { err "Could not write $target"; return 1; }
     log "Replaced the dangling symlink $target with a local file"
     return 0
   fi
@@ -221,7 +240,7 @@ wrap_local_file(){
       return 0
     fi
     rm -f "$target"
-    write_wrapper "$target" "$kind" "$block"
+    write_wrapper "$target" "$kind" "$block" || { err "Could not write $target"; return 1; }
     log "Converted $target from a symlink into a local file"
     return 0
   fi
@@ -233,7 +252,7 @@ wrap_local_file(){
 
   if [[ -f "$target" ]]; then
     if has_managed_block "$target"; then
-      result="$(replace_managed_block "$target" "$block")"
+      result="$(replace_managed_block "$target" "$block")" || return 1
       log "Managed block in $target is $result"
       return 0
     fi
@@ -242,18 +261,18 @@ wrap_local_file(){
       return 0
     fi
     backup="${target}.bak.$(date +%Y%m%d%H%M%S)"
-    cp -p "$target" "$backup"
+    cp -p "$target" "$backup" || { err "Could not back up $target; leaving it unchanged"; return 1; }
     if [[ "$kind" == git ]]; then
-      { printf '%s\n' "$block"; cat "$backup"; } > "$target"
+      { printf '%s\n' "$block"; cat "$backup"; } > "$target" || { err "Could not write $target (the original is kept at $backup)"; return 1; }
       log "Added the managed block to $target (original kept at $backup)"
     else
-      write_wrapper "$target" "$kind" "$block"
+      write_wrapper "$target" "$kind" "$block" || { err "Could not write $target (the original is kept at $backup)"; return 1; }
       warn "Replaced $target (original kept at $backup); move anything you still need to ~/.zshrc.local"
     fi
     return 0
   fi
 
-  write_wrapper "$target" "$kind" "$block"
+  write_wrapper "$target" "$kind" "$block" || { err "Could not write $target"; return 1; }
   log "Created $target"
 }
 
@@ -323,9 +342,9 @@ link_batcat(){
 
 apt_setup(){
   log "*** Linux (apt) setup ***"
-  command -v apt-get >/dev/null 2>&1 || { err "apt-get not found; install tmux bat ripgrep neovim fzf jq shellcheck zsh unzip gh yourself"; return 1; }
+  command -v apt-get >/dev/null 2>&1 || { warn "apt-get not found; install tmux bat ripgrep neovim fzf jq shellcheck zsh unzip gh yourself"; return 0; }
   local wanted=(tmux:tmux bat:bat rg:ripgrep nvim:neovim fzf:fzf jq:jq shellcheck:shellcheck zsh:zsh unzip:unzip)
-  local missing=() entry bin
+  local missing=() entry bin names
   for entry in "${wanted[@]}"; do
     bin="${entry%%:*}"
     command -v "$bin" >/dev/null 2>&1 && continue
@@ -333,9 +352,11 @@ apt_setup(){
     missing+=("${entry#*:}")
   done
   if (( ${#missing[@]} > 0 )); then
-    log "Installing $(IFS=' '; echo "${missing[*]}")"
-    sudo apt-get update -y
-    sudo apt-get install -y "${missing[@]}"
+    names="$(IFS=' '; echo "${missing[*]}")"
+    log "Installing $names"
+    # A package problem must not stop the links, wrappers and hooks, so it only warns.
+    sudo apt-get update -y || warn "apt-get update failed; trying the install anyway"
+    sudo apt-get install -y "${missing[@]}" || warn "apt-get install failed; install $names yourself"
   else
     log "Base packages $ALREADY_INSTALLED_MSG"
   fi

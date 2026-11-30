@@ -29,8 +29,11 @@ DRY_RUN=0
 WITH_SKILLS=0
 COPIED=0
 SKIPPED=0
+COPIED_RELS=()
 
-# Paths relative to $HOME. Add your own here if you need more.
+# Paths relative to $HOME. Add your own here if you need more. The denylist holds private
+# patterns (internal hostnames) that scan-secrets.sh checks for, so it is carried along: a new
+# Mac without it would silently stop checking for them.
 SNAPSHOT_FILES=(
   .zshrc
   .zshrc.local
@@ -41,6 +44,7 @@ SNAPSHOT_FILES=(
   .ssh/config
   .config/gh/config.yml
   .config/atuin/config.toml
+  .config/dotfiles/denylist
 )
 
 usage(){ awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "${BASH_SOURCE[0]}"; }
@@ -73,9 +77,39 @@ copy_if_clean(){
   else
     mkdir -p "$(dirname "$dest_file")"
     cp -p "$source_file" "$dest_file"
+    COPIED_RELS+=("${dest_file#"$DEST"/}")
     log "Copied $source_file"
   fi
   COPIED=$((COPIED + 1))
+}
+
+# unignore_copied: a global ignore file (the one this repo ships lists .zshrc.local) would make
+# a plain "git add -A" in the overlay skip files that were just copied, and a wiped Mac would
+# lose them. An exception per file in the overlay's own .gitignore outranks core.excludesFile
+# and travels with the repository.
+unignore_copied(){
+  local rel rc ignore_file="$DEST/.gitignore"
+  (( ${#COPIED_RELS[@]} > 0 )) || return 0
+  for rel in "${COPIED_RELS[@]}"; do
+    rc=0
+    git -C "$DEST" check-ignore -q -- "$rel" || rc=$?
+    case "$rc" in
+      1) continue ;;
+      0) ;;
+      *) warn "Could not check whether $rel is ignored in $DEST"; continue ;;
+    esac
+    if [[ ! -f "$ignore_file" ]]; then
+      printf '# Written by snapshot-private.sh: a global ignore file must not hide files this overlay carries.\n' > "$ignore_file"
+    fi
+    grep -qxF "!/$rel" "$ignore_file" || printf '!/%s\n' "$rel" >> "$ignore_file"
+    rc=0
+    git -C "$DEST" check-ignore -q -- "$rel" || rc=$?
+    if (( rc == 0 )); then
+      warn "$rel is still ignored in $DEST (a parent directory is excluded); add it with: git -C '$DEST' add -f '$rel'"
+    else
+      log "Un-ignored $rel in the overlay (a global ignore file lists it)"
+    fi
+  done
 }
 
 snapshot_files(){
@@ -141,6 +175,7 @@ main(){
   snapshot_files
   if (( WITH_SKILLS )); then snapshot_skills; fi
   snapshot_brewfile
+  unignore_copied
   log "$COPIED file(s) copied, $SKIPPED skipped"
   if (( ! DRY_RUN )); then
     log "Review: git -C '$DEST' status && git -C '$DEST' diff"

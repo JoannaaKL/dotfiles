@@ -97,7 +97,7 @@ check_links(){
 
 check_repo(){
   section "Repository safety"
-  local hooks scan_status=0
+  local hooks denylist scan_status=0
   (cd "$SCRIPT_DIR" && ./scan-secrets.sh --tracked >/dev/null 2>&1) || scan_status=$?
   case "$scan_status" in
     0) pass "no credentials or machine-specific paths in tracked files" ;;
@@ -106,6 +106,12 @@ check_repo(){
   esac
   hooks="$(git -C "$SCRIPT_DIR" config --local --get core.hooksPath 2>/dev/null || true)"
   if [[ "$hooks" == .githooks ]]; then pass "git hooks enabled"; else caution "git hooks not enabled (make hooks)"; fi
+  denylist="${SCAN_SECRETS_DENYLIST:-$HOME/.config/dotfiles/denylist}"
+  if [[ -f "$denylist" ]]; then
+    pass "private-pattern denylist present"
+  else
+    caution "no private-pattern denylist at $denylist: internal hostnames and similar are not checked (restore it from the private overlay, or see README, Safety)"
+  fi
 }
 
 # check_mode <path> <description> <preferred mode> [other accepted modes...]

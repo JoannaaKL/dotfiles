@@ -9,7 +9,28 @@ export SCRIPT_DIR
 # Shared helpers: logging, safe_link, local wrappers, package setup (see helpers.sh)
 # shellcheck source=helpers.sh
 source "$SCRIPT_DIR/helpers.sh"
-trap 'err "Failed near line $LINENO"' ERR
+IN_SOFT_STEP=""
+trap '[[ -n "$IN_SOFT_STEP" ]] || err "Failed near line $LINENO"' ERR
+
+# soft_step <function>: run a step that can fail for reasons outside this repo, usually the
+# network. A failure is reported and remembered, and the rest of the install still runs, so a
+# flaky clone cannot leave the links, commands and git hooks undone; main exits non-zero at the
+# end. The step runs in a subshell with errexit forced on: errexit is ignored inside a function
+# called from a condition, and a failed cp must still stop the rm -rf that follows it.
+FAILED_STEPS=""
+soft_step(){
+  local step="$1" status=0
+  IN_SOFT_STEP=1
+  set +e
+  ( set -e; "$step" )
+  status=$?
+  set -e
+  IN_SOFT_STEP=""
+  if (( status != 0 )); then
+    warn "$step failed (exit $status); continuing with the remaining steps"
+    FAILED_STEPS="$FAILED_STEPS $step"
+  fi
+}
 
 link_dotfiles(){
   section "Symlinking dotfiles"
@@ -109,6 +130,10 @@ install_spaceship(){
   section "Setting up Spaceship theme"
   local themes_dir="$HOME/.oh-my-zsh/custom/themes"
   local theme_dir="$themes_dir/spaceship-prompt" aside
+  if [[ ! -f "$HOME/.oh-my-zsh/oh-my-zsh.sh" ]]; then
+    warn "Oh My Zsh is not installed, so the Spaceship theme is skipped"
+    return 0
+  fi
   if [[ -d "$theme_dir" && ! -f "$theme_dir/spaceship.zsh-theme" ]]; then
     aside="${theme_dir}.partial.$(date +%Y%m%d%H%M%S)"
     mv "$theme_dir" "$aside"
@@ -167,21 +192,26 @@ install_catchup(){
 main(){
   init_homebrew || true
   preflight
+  enable_git_hooks         # offline and quick: the secret scan is on even if a later step fails
   setup                    # packages: Homebrew bundle on macOS, apt on Linux (helpers.sh)
   restore_private_overlay  # optional private files, only where missing
   link_dotfiles
   wrap_local_files
   install_neovim
-  install_oh_my_zsh
-  install_spaceship
+  soft_step install_oh_my_zsh
+  soft_step install_spaceship
   install_fonts
   install_sparse_checkout
   install_pr_review_loop
   install_catchup
-  enable_git_hooks
   install_overlay_packages # last: a stale entry in a long Brewfile must not block the steps above
   export SPACESHIP_CONFIG="$HOME/.spaceship.zsh"
   export PATH="$HOME/.local/bin:$HOME/bin:$PATH"
+  if [[ -n "$FAILED_STEPS" ]]; then
+    section "Bootstrap finished with failures"
+    warn "These steps failed:$FAILED_STEPS. Fix the cause shown above and re-run install.sh."
+    exit 1
+  fi
   section "Bootstrap complete"
   log "Review any [warn] lines above, then run ./doctor.sh"
   log "Start a new shell or run: source ~/.zshrc"
