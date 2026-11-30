@@ -90,16 +90,16 @@ Opinionated workstation + Codespaces bootstrap.
 The `install.sh` script performs the following actions:
 
 1. **Preflight checks** - Verifies `git` and `curl` (and Homebrew on macOS)
-2. **Packages**
+2. **Git hooks** - Enables `.githooks` for this clone unless `core.hooksPath` or a custom hook is already set. This comes first because it needs no network, so the secret scan is on even if a later step fails
+3. **Packages**
    - **macOS**: `brew bundle --no-upgrade` with the [Brewfile](Brewfile), so tools that are already installed are not upgraded, plus the Copilot CLI cask when `copilot` is missing
-   - **Linux/Codespaces**: one `apt-get install` for whatever is missing (`bat` is exposed as `bat` although Debian names it `batcat`), then `gh` on its own because the shared `.gitconfig` calls `gh auth git-credential` and not every apt release has it; a failure only warns
+   - **Linux/Codespaces**: one `apt-get install` for whatever is missing (`bat` is exposed as `bat` although Debian names it `batcat`), then `gh` on its own because the shared `.gitconfig` calls `gh auth git-credential` and not every apt release has it. A package failure, or a system without `apt-get`, only warns and the rest of the install carries on
    - Every platform: an existing `~/.netrc` is set to mode 600 first, and a proxy entry is never appended through a symlinked `~/.netrc`
-3. **Private overlay** (optional) - Restores files from `~/.dotfiles-private/home` (owner-only: mode 600, or 700 for files that are executable in the overlay) where the target does not exist yet, skipping any path behind a symlinked directory; the overlay's `Brewfile` is installed as the last step
-4. **Symlinks** - `.tmux.conf`, `.spaceship.zsh`, `.gitmessage` and the global ignore file `.gitignore_global` (as `~/.gitignore`). Existing files are backed up. A symlink that points somewhere else, for example into another clone, is left alone; `DOTFILES_FORCE=1 ./install.sh` repoints it
-5. **Local config files** - `~/.zshrc` and `~/.gitconfig` (see [Local config and safety](#local-config-and-safety)) and a private `~/.zshrc.local` created from the template
-6. **Tools** - Neovim config (a missing `nvim` only warns), Oh My Zsh (cloned, not piped from `curl`), the Spaceship theme (an incomplete directory is moved aside and the theme link is always ensured), and the Meslo Nerd Font on Linux workstations (macOS gets it from the Brewfile, Codespaces renders fonts in the client)
-7. **PR review and catchup commands** - Links `pr-review`, `pr-address-feedback`, `pr-review-loop`, `catchup` and their Copilot skills
-8. **Git hooks** - Enables `.githooks` for this clone unless `core.hooksPath` or a custom hook is already set
+4. **Private overlay** (optional) - Restores files from `~/.dotfiles-private/home` (owner-only: mode 600, or 700 for files that are executable in the overlay) where the target does not exist yet, skipping any path behind a symlinked directory; the overlay's `Brewfile` is installed as the last step
+5. **Symlinks** - `.tmux.conf`, `.spaceship.zsh`, `.gitmessage` and the global ignore file `.gitignore_global` (as `~/.gitignore`). Existing files are backed up. A symlink that points somewhere else, for example into another clone, is left alone; `DOTFILES_FORCE=1 ./install.sh` repoints it
+6. **Local config files** - `~/.zshrc` and `~/.gitconfig` (see [Local config and safety](#local-config-and-safety)) and a private `~/.zshrc.local` created from the template. An existing file is replaced only after a verified backup, and a failing step leaves it as it was
+7. **Tools** - Neovim config (a missing `nvim` only warns), Oh My Zsh (cloned, not piped from `curl`), the Spaceship theme (skipped without Oh My Zsh; an incomplete directory is moved aside and the theme link is always ensured), and the Meslo Nerd Font on Linux workstations (macOS gets it from the Brewfile, Codespaces renders fonts in the client). The two clones are network steps: if one fails, the installer says so, finishes the remaining steps and exits 1
+8. **PR review and catchup commands** - Links `pr-review`, `pr-address-feedback`, `pr-review-loop`, `catchup` and their Copilot skills
 
 ### Manual Setup (Optional)
 
@@ -128,15 +128,18 @@ password manager (for example 1Password), never in a dotfile.
 Safety nets:
 
 - **`scan-secrets.sh`** scans tracked files, the index (`--staged`) or all history (`--history`)
-  for GitHub, AWS and Slack tokens, PEM and PGP private keys, JWTs, bearer tokens, credential-like
-  `key = value` assignments (quoted or not), netrc entries (also with machine, login and password
-  on separate lines) and npm passwords, Entra/Azure tenant and
+  for GitHub, AWS and Slack tokens, AWS secret keys, PEM and PGP private keys, JWTs, bearer and
+  Basic auth headers, credentials embedded in URLs (a user and password before the `@`), credential-like
+  `key = value` assignments (quoted or not, 8 characters or more), netrc entries (also with
+  machine, login and password on separate lines) and npm passwords, Entra/Azure tenant and
   subscription IDs, hard-coded `/Users/<name>/` paths and credential file names, including ones a
   merge commit introduces. Binary files are searched as text, so a credential cannot hide in one. It prints
   `file:line [rule]` and never the matched value, and it fails closed: exit 2 if git or the
-  denylist cannot be read. Private patterns (internal hostnames) must not appear in a public
-  repo, so list them one regex per line in the untracked `~/.config/dotfiles/denylist`. It is a
-  backstop, not proof that nothing sensitive is present.
+  denylist cannot be read, or if `SCAN_SECRETS_DENYLIST` names a file that does not exist. Private
+  patterns (internal hostnames) must not appear in a public repo, so list them one regex per line
+  in the untracked `~/.config/dotfiles/denylist`; `snapshot-private.sh` carries that file to the
+  private overlay and `./doctor.sh` warns when it is missing. The scanner is a backstop, not proof
+  that nothing sensitive is present.
 - **Git hooks** (`.githooks`) run the scanner on `pre-commit` (the index) and `pre-push` (every commit
   the remote does not have yet, which also covers merge commits and a secret added then removed).
   The push boundary is the SHA the remote advertises, never a possibly stale remote-tracking ref,
@@ -144,8 +147,8 @@ Safety nets:
   blocks the commit or push. `--no-verify` skips them; GitHub secret scanning with push
   protection is the server-side backstop.
 - **`./doctor.sh`** reports tool-written edits behind symlinks, loose permissions on `~/.netrc`,
-  `~/.ssh` keys and `~/.zshrc.local`, and `IdentityFile` paths that do not exist. `--fix` only
-  runs `chmod`; `--time` also measures zsh startup.
+  `~/.ssh` keys and `~/.zshrc.local`, `IdentityFile` paths that do not exist and a missing scanner
+  denylist. `--fix` only runs `chmod`; `--time` also measures zsh startup.
 - **Ignore files**: `.gitignore` applies to this repo only. `.gitignore_global` is deployed as
   `~/.gitignore` (`core.excludesfile`) and applies to every repo, so it holds only specific
   patterns. It still ignores `*mcp*.json` on purpose, because MCP client configs can contain
@@ -154,9 +157,12 @@ Safety nets:
 ## Moving to a new Mac
 
 1. **Old Mac**: run `./snapshot-private.sh` (add `--with-skills` for your Copilot skills). It copies
-   non-secret local files (`.zshrc.local`, `.zshenv`, `.zprofile`, `.gitconfig`, `.ssh/config`, ...)
-   and a `Brewfile` of everything installed into `~/.dotfiles-private`, skipping anything that looks
-   like a credential. It never writes through a symlink inside the overlay. Review it, then push it to a **private** repository, for example
+   non-secret local files (`.zshrc.local`, `.zshenv`, `.zprofile`, `.gitconfig`, `.ssh/config`, the
+   scanner denylist, ...) and a `Brewfile` of everything installed into `~/.dotfiles-private`,
+   skipping anything that looks like a credential. It never writes through a symlink inside the
+   overlay, and it adds an exception to the overlay's own `.gitignore` for any copied file that
+   your global ignore would hide (the shipped one lists `.zshrc.local`), so a plain `git add -A`
+   picks everything up. Review it, then push it to a **private** repository, for example
    `gh repo create dotfiles-private --private --source ~/.dotfiles-private --push`.
 2. **Secrets**: keep SSH keys, access tokens and the `.netrc` token in 1Password (or similar), not in
    any repository. macOS Migration Assistant is the alternative for a 1:1 copy of everything.

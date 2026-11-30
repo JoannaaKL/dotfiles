@@ -35,10 +35,13 @@ private-key@@-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----
 netrc-password@@machine[[:space:]]+[^[:space:]]+[[:space:]]+login[[:space:]]+[^[:space:]]+[[:space:]]+password[[:space:]]+[^$%[:space:]"'}]+
 npm-auth-token@@_(auth(Token)?|password)[[:space:]]*=[[:space:]]*[^$[:space:]]{8,}
 entra-tenant-id@@(login\.microsoftonline\.com|login\.windows\.net|sts\.windows\.net)/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}
-i:credential-assignment@@(pass(word|wd)|secret|token|api[_-]?key)["']?[[:space:]]*[:=][[:space:]]*["'][^"'$[:space:]]{12,}["']
-i:credential-unquoted@@(pass(word|wd)|secret|token|api[_-]?key)["']?[[:space:]]*[:=][[:space:]]*[A-Za-z_.+/=-]*[0-9][A-Za-z0-9+/=_.-]{14,}
+i:credential-assignment@@(pass(word|wd)|mysql_pwd|secret|token|api[_-]?key)["']?[[:space:]]*[:=][[:space:]]*["'][^"'$<{%[:space:]][^"'$[:space:]]{7,}["']
+i:credential-unquoted@@(pass(word|wd)|mysql_pwd|secret|token|api[_-]?key)["']?[[:space:]]*[:=][[:space:]]*[A-Za-z_.+/=-]*[0-9][A-Za-z0-9+/=_.-]{7,}
 jwt@@eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}
 i:bearer-token@@bearer[[:space:]]+[A-Za-z0-9._~+/=-]{20,}
+i:basic-auth@@authorization["']?[[:space:]]*[:=][[:space:]]*["']?basic[[:space:]]+[A-Za-z0-9+/]{8,}
+i:aws-secret-key@@secret[_-]?access[_-]?key["']?[[:space:]]*[:=][[:space:]]*["']?[A-Za-z0-9/+=]{40}
+url-credentials@@://[^/@[:space:]:$<>{}%]*:[^/@[:space:]$<>{}%"']{3,}@
 i:azure-id-assignment@@(tenant|subscription|client)[_-]?id["']?[[:space:]]*[:=][[:space:]]*["']?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}
 EOF
 
@@ -139,7 +142,7 @@ denylist_rules(){
 is_forbidden_path(){
   case "${1##*/}" in
     *.example|*.sample|*.template|*.pub) return 1 ;;
-    .netrc|.npmrc|.pypirc|.env|.env.*) return 0 ;;
+    .netrc|.npmrc|.pypirc|.env|.env.*|.git-credentials|.pgpass|.vault-token|.htpasswd) return 0 ;;
     id_rsa|id_rsa.*|id_dsa|id_dsa.*|id_ecdsa|id_ecdsa.*|id_ed25519|id_ed25519.*) return 0 ;;
     *.pem|*.p12|*.pfx|*.key|*.keystore|*.jks) return 0 ;;
   esac
@@ -270,6 +273,9 @@ main(){
     --tracked|--staged|--history)
       top="$(git rev-parse --show-toplevel 2>/dev/null)" || fail_scan "not inside a git repository"
       denylist="${SCAN_SECRETS_DENYLIST:-$HOME/.config/dotfiles/denylist}"
+      # A missing default file is normal. A path the caller named explicitly that does not
+      # exist is a typo, and carrying on would silently skip the private-pattern check.
+      if [[ -n "${SCAN_SECRETS_DENYLIST:-}" && ! -e "$denylist" ]]; then fail_scan "SCAN_SECRETS_DENYLIST points at $denylist, which does not exist"; fi
       if [[ -e "$denylist" && ! -r "$denylist" ]]; then fail_scan "cannot read the denylist $denylist"; fi
       cd "$top"
       "scan_${mode#--}" "$@"

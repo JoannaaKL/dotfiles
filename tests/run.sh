@@ -223,9 +223,17 @@ t_scan_flags_forbidden_filenames_but_not_templates(){
   ./scan-secrets.sh --staged
   : > .netrc
   git add -f .netrc
-  local out
+  local out name
   if out="$(./scan-secrets.sh --staged 2>&1)"; then echo ".netrc was not flagged"; return 1; fi
   assert_contains "$out" ".netrc [forbidden-filename]"
+  for name in .git-credentials .pgpass .vault-token .htpasswd; do
+    : > "$name"
+    git add -f "$name"
+  done
+  if out="$(./scan-secrets.sh --staged 2>&1)"; then echo "credential store files were not flagged"; return 1; fi
+  for name in .git-credentials .pgpass .vault-token .htpasswd; do
+    assert_contains "$out" "$name [forbidden-filename]"
+  done
 }
 
 t_scan_hygiene_applies_to_tracked_files_not_history(){
@@ -270,6 +278,10 @@ t_scan_denylist_flags_private_patterns_and_fails_closed(){
   local rc=0
   SCAN_SECRETS_DENYLIST="$WORK/deny-broken" ./scan-secrets.sh --tracked >/dev/null 2>&1 || rc=$?
   assert_eq "$rc" 2
+  rc=0
+  SCAN_SECRETS_DENYLIST="$WORK/no-such-denylist" ./scan-secrets.sh --tracked >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" 2
+  assert_status 0 env -u SCAN_SECRETS_DENYLIST ./scan-secrets.sh --tracked
 }
 
 t_scan_path_mode_uses_credential_rules_only(){
@@ -325,6 +337,50 @@ t_scan_covers_common_credential_shapes_but_not_lookalikes(){
   assert_contains "$out" "npmrc.txt:1 [npm-auth-token]"
   assert_contains "$out" "authority.txt:1 [entra-tenant-id]"
   assert_lacks "$out" "$value"
+  assert_lacks "$out" "lookalikes.txt"
+}
+
+t_scan_covers_url_credentials_aws_keys_basic_auth_and_short_passwords(){
+  new_repo "$WORK/s13b"
+  cd "$WORK/s13b"
+  local pw aws out
+  pw=Zx81qLmN9pQ
+  aws=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN
+  # shellcheck disable=SC2016  # The variable references are the literal text under test.
+  printf '%s\n' \
+    'url = https://user:${TOKEN}@example.test/repo.git' \
+    'url = https://user:<password>@example.test/' \
+    'remote = git@github.com:owner/repo.git' \
+    'url = ssh://git@example.test:22/owner/repo.git' \
+    'url = http://localhost:8080/path@x' \
+    'Authorization: Basic ${BASIC_TOKEN}' \
+    'Authorization: Basic <base64>' \
+    'basic authentication is enabled' \
+    'AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}' \
+    'password = "<your-password>"' \
+    'DB_PASSWORD="$DB_PASSWORD"' \
+    'OLDPWD=/some/where/else/entirely' > lookalikes.txt
+  git add lookalikes.txt
+  ./scan-secrets.sh --staged
+  printf 'url = https://%s:%s@example.test/repo.git\n' octocat "$pw" > url.txt
+  printf 'REDIS_URL=redis://:%s@cache.example.test:6379\n' "$pw" > redis.txt
+  printf '[default]\naws_secret_access_key = %s\n' "$aws" > aws-credentials
+  printf 'export AWS_SECRET_ACCESS_KEY=%s\n' "$aws" > exports.sh
+  printf 'curl -H "Authorization: Basic %s"\n' "$(printf 'octocat:%s' "$pw" | base64)" > basic.sh
+  printf 'DB_PASSWORD="%s"\n' 'hunter2!x' > short-quoted.sh
+  printf 'MYSQL_PWD=%s\n' hunter2hunter2 > mysql.sh
+  git add -A
+  if out="$(./scan-secrets.sh --staged 2>&1)"; then echo "credential shapes were not flagged"; return 1; fi
+  assert_contains "$out" "url.txt:1 [url-credentials]"
+  assert_contains "$out" "redis.txt:1 [url-credentials]"
+  assert_contains "$out" "aws-credentials:2 [aws-secret-key]"
+  assert_contains "$out" "exports.sh:1 [aws-secret-key]"
+  assert_contains "$out" "basic.sh:1 [basic-auth]"
+  assert_contains "$out" "short-quoted.sh:1 [credential-assignment]"
+  assert_contains "$out" "mysql.sh:1 [credential-unquoted]"
+  assert_lacks "$out" "$pw"
+  assert_lacks "$out" "$aws"
+  assert_lacks "$out" "hunter2"
   assert_lacks "$out" "lookalikes.txt"
 }
 
@@ -485,6 +541,16 @@ t_safe_link_never_destroys_anything(){
   ln -s "$WORK/sl/gone" t-dangling
   safe_link "$WORK/sl/src" "$WORK/sl/t-dangling"
   assert_eq "$(readlink t-dangling)" "$WORK/sl/src"
+
+  printf 'precious\n' > t-unbacked
+  mkdir -p "$WORK/fail-mv"
+  printf '#!/bin/sh\nexit 1\n' > "$WORK/fail-mv/mv"
+  chmod +x "$WORK/fail-mv/mv"
+  local rc=0
+  PATH="$WORK/fail-mv:$PATH" safe_link "$WORK/sl/src" "$WORK/sl/t-unbacked" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || { echo "a failed backup was not reported"; return 1; }
+  assert_regular_file t-unbacked
+  assert_file_has t-unbacked precious
 }
 
 t_secure_file_tightens_files_and_skips_symlinks(){
@@ -712,6 +778,46 @@ t_wrap_replaces_dangling_links_and_protects_malformed_files(){
   assert_empty "$(find "$HOME" -maxdepth 1 -name '.zshrc.bak.*')"
 }
 
+# The refresh must leave ~/.zshrc and ~/.gitconfig byte for byte intact when mktemp, awk or cp
+# fails, and must say so. It runs after "|| rc=$?", where errexit is off, as it also is inside
+# a command substitution: every step has to be checked explicitly.
+t_managed_block_refresh_leaves_the_file_intact_when_a_step_fails(){
+  use_home block-fail
+  new_clone "$HOME/dotfiles"
+  use_helpers "$HOME/dotfiles"
+  local kind name tool before rc
+  for kind in zsh git; do
+    if [[ "$kind" == zsh ]]; then
+      name=.zshrc
+      printf 'export MINE=1\n' > "$HOME/$name"
+    else
+      name=.gitconfig
+      printf '[user]\n\temail = mine@example.test\n' > "$HOME/$name"
+    fi
+    wrap_local_file "$name" "$kind" >/dev/null 2>&1
+    printf '# appended by a tool\n' >> "$HOME/$name"
+    chmod 640 "$HOME/$name"
+    new_clone "$HOME/moved"
+    SCRIPT_DIR="$HOME/moved"
+    before="$(cksum < "$HOME/$name")"
+    for tool in mktemp cp awk; do
+      mkdir -p "$WORK/fail-$tool"
+      printf '#!/bin/sh\nexit 1\n' > "$WORK/fail-$tool/$tool"
+      chmod +x "$WORK/fail-$tool/$tool"
+      rc=0
+      PATH="$WORK/fail-$tool:$PATH" wrap_local_file "$name" "$kind" >/dev/null 2>&1 || rc=$?
+      [ "$rc" -ne 0 ] || { echo "a failing $tool was not reported for $name"; return 1; }
+      assert_eq "$(cksum < "$HOME/$name")" "$before"
+      assert_empty "$(find "$HOME" -maxdepth 1 -name "$name.??????")"
+    done
+    wrap_local_file "$name" "$kind" >/dev/null 2>&1
+    assert_file_has "$HOME/$name" "appended by a tool"
+    assert_file_has "$HOME/$name" "/moved/$name"
+    assert_eq "$(file_mode "$HOME/$name")" 640
+    SCRIPT_DIR="$HOME/dotfiles"
+  done
+}
+
 t_enable_git_hooks_respects_a_global_hooks_path(){
   use_home hooks
   new_repo "$WORK/hk"
@@ -729,13 +835,37 @@ t_snapshot_copies_clean_files_and_skips_credentials(){
   printf 'export A=1\n' > "$HOME/.zshrc.local"
   printf '//registry.example.test/:_auth%s=%s\n' Token abcdef123456 > "$HOME/.npmrc"
   ln -s "$WORK/nowhere" "$HOME/.zshenv"
+  mkdir -p "$HOME/.config/dotfiles"
+  printf 'internal\\.example\\.test\n' > "$HOME/.config/dotfiles/denylist"
   local out
   out="$(PATH="$WORK/stubs:$PATH" DOTFILES_PRIVATE="$WORK/priv" "$ROOT/snapshot-private.sh" 2>&1)"
   assert_exists "$WORK/priv/home/.zshrc.local"
+  assert_exists "$WORK/priv/home/.config/dotfiles/denylist"
   assert_missing "$WORK/priv/home/.npmrc"
   assert_missing "$WORK/priv/home/.zshenv"
   assert_dir "$WORK/priv/.git"
   assert_lacks "$out" "abcdef123456"
+}
+
+# The shipped global ignore lists .zshrc.local, so without an exception in the overlay a plain
+# "git add -A" would skip the file the overlay exists for, and a wiped Mac would lose it.
+t_snapshot_keeps_files_that_a_global_ignore_would_hide(){
+  use_home snapshot-ignored
+  cp "$ROOT/.gitignore_global" "$HOME/.gitignore"
+  git config --global core.excludesfile "$HOME/.gitignore"
+  fresh_dir "$WORK/plain-repo"
+  git init -q "$WORK/plain-repo"
+  : > "$WORK/plain-repo/.zshrc.local"
+  assert_status 0 git -C "$WORK/plain-repo" check-ignore -q .zshrc.local
+  printf 'export A=1\n' > "$HOME/.zshrc.local"
+  local overlay="$WORK/snap-ignored" before
+  PATH="$WORK/stubs:$PATH" DOTFILES_PRIVATE="$overlay" "$ROOT/snapshot-private.sh" >/dev/null 2>&1
+  git -C "$overlay" add -A
+  assert_contains "$(git -C "$overlay" ls-files)" "home/.zshrc.local"
+  before="$(cat "$overlay/.gitignore")"
+  PATH="$WORK/stubs:$PATH" DOTFILES_PRIVATE="$overlay" "$ROOT/snapshot-private.sh" >/dev/null 2>&1
+  assert_eq "$(cat "$overlay/.gitignore")" "$before"
+  assert_eq "$(grep -c 'zshrc.local' "$overlay/.gitignore")" 1
 }
 
 t_snapshot_refuses_an_overlay_inside_the_public_repo(){
@@ -788,6 +918,12 @@ t_doctor_reports_loose_permissions_bad_identity_files_and_tool_written_links(){
   assert_contains "$out" "does not exist"
   assert_contains "$out" "uncommitted edits"
   assert_contains "$out" "no credentials or machine-specific paths in tracked files"
+  assert_contains "$out" "no private-pattern denylist"
+  mkdir -p "$HOME/.config/dotfiles"
+  printf 'zzz-no-such-host-[0-9]+\n' > "$HOME/.config/dotfiles/denylist"
+  out="$("$ROOT/doctor.sh" 2>&1 || true)"
+  assert_contains "$out" "private-pattern denylist present"
+  assert_lacks "$out" "no private-pattern denylist"
   "$ROOT/doctor.sh" --fix >/dev/null 2>&1 || true
   assert_eq "$(file_mode "$HOME/.netrc")" 600
 }
@@ -874,6 +1010,60 @@ t_install_survives_failing_package_installs(){
   assert_file_has "$WORK/brew-fails.log" "overlay Brewfile reported failures"
 }
 
+# A failing clone must not leave the secret-scan hooks off or the later links undone, but it
+# must still show up in the exit status.
+t_install_continues_after_a_failed_clone_and_still_enables_hooks(){
+  use_home clone-fails
+  export PATH="$WORK/stubs:$PATH" CODESPACES=true
+  local clone="$HOME/dotfiles" shim="$WORK/git-shim" real_git rc=0
+  copy_repo "$clone"
+  real_git="$(command -v git)"
+  mkdir -p "$shim"
+  # shellcheck disable=SC2016  # $1 and $@ belong to the generated shim.
+  printf '#!/bin/sh\nif [ "$1" = clone ]; then echo "fatal: simulated network failure" >&2; exit 128; fi\nexec "%s" "$@"\n' "$real_git" > "$shim/git"
+  chmod +x "$shim/git"
+  PATH="$shim:$PATH" "$clone/install.sh" > "$WORK/clone-fails.log" 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || { echo "a failed clone was not reflected in the exit status"; return 1; }
+  assert_eq "$(git -C "$clone" config --local --get core.hooksPath)" .githooks
+  assert_regular_file "$HOME/.zshrc"
+  assert_symlink "$HOME/.local/bin/catchup"
+  assert_symlink "$HOME/bin/sparse-checkout.sh"
+  assert_file_has "$WORK/clone-fails.log" "install_oh_my_zsh"
+  assert_file_has "$WORK/clone-fails.log" "Spaceship theme is skipped"
+  assert_file_lacks "$WORK/clone-fails.log" "install_spaceship failed"
+  assert_missing "$HOME/.oh-my-zsh/custom/themes/spaceship-prompt"
+}
+
+# Hooks are enabled before any step that can fail hard (here every ln fails), not after it.
+t_install_enables_hooks_before_a_step_that_aborts(){
+  use_home hooks-first
+  export PATH="$WORK/stubs:$PATH" CODESPACES=true
+  local clone="$HOME/dotfiles" shim="$WORK/ln-shim" rc=0
+  copy_repo "$clone"
+  mkdir -p "$shim"
+  printf '#!/bin/sh\nexit 1\n' > "$shim/ln"
+  chmod +x "$shim/ln"
+  PATH="$shim:$PATH" "$clone/install.sh" > "$WORK/hooks-first.log" 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || { echo "a failing ln did not stop the installer"; return 1; }
+  assert_eq "$(git -C "$clone" config --local --get core.hooksPath)" .githooks
+}
+
+t_apt_setup_warns_instead_of_aborting_when_apt_fails(){
+  use_home apt-fails
+  use_helpers "$ROOT"
+  mkdir -p "$WORK/apt-bin" "$WORK/empty-bin"
+  cp "$WORK/stubs/sudo" "$WORK/stubs/apt-get" "$WORK/apt-bin/"
+  local out
+  : > "$STUB_LOG"
+  out="$(STUB_APT_FAIL=update PATH="$WORK/apt-bin" apt_setup 2>&1)"
+  assert_contains "$out" "apt-get update failed"
+  assert_file_has "$STUB_LOG" "apt-get install -y"
+  out="$(STUB_APT_FAIL=install PATH="$WORK/apt-bin" apt_setup 2>&1)"
+  assert_contains "$out" "apt-get install failed"
+  out="$(PATH="$WORK/empty-bin" apt_setup 2>&1)"
+  assert_contains "$out" "apt-get not found"
+}
+
 
 t_oh_my_zsh_partial_directory_is_repaired_keeping_custom_content(){
   use_home omz
@@ -905,6 +1095,7 @@ t_spaceship_incomplete_directory_is_moved_aside_and_the_theme_is_linked(){
   git -C "$origin" add -A
   git -C "$origin" commit -q -m theme
   mkdir -p "$themes/spaceship-prompt"
+  : > "$HOME/.oh-my-zsh/oh-my-zsh.sh"
   printf 'mine\n' > "$themes/spaceship-prompt/marker"
   export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$origin.insteadOf" GIT_CONFIG_VALUE_0=https://github.com/spaceship-prompt/spaceship-prompt.git
   # shellcheck source=/dev/null
@@ -952,6 +1143,7 @@ main(){
   run "--path uses credential rules only" t_scan_path_mode_uses_credential_rules_only
   run "JWT, bearer token and Azure ids flagged, placeholders allowed" t_scan_covers_jwt_bearer_and_azure_ids
   run "common credential shapes flagged, lookalikes allowed" t_scan_covers_common_credential_shapes_but_not_lookalikes
+  run "URL credentials, AWS keys, Basic auth, short passwords flagged" t_scan_covers_url_credentials_aws_keys_basic_auth_and_short_passwords
   run "scanner fails closed when git or the denylist cannot be read" t_scan_fails_closed_when_git_cannot_answer
   run "staged scan reads the index, not the working tree" t_scan_staged_reads_the_index_not_the_working_tree
   run "history flags a removed credential file name" t_scan_history_flags_forbidden_filenames_even_after_removal
@@ -976,11 +1168,13 @@ main(){
   run "git wrapper: local over shared, tool writes stay local" t_git_wrapper_layers_local_over_shared_and_tools_write_locally
   run "git include path with # and ; is quoted" t_git_wrapper_quotes_clone_paths_with_comment_characters
   run "dangling links replaced, malformed markers protected" t_wrap_replaces_dangling_links_and_protects_malformed_files
+  run "managed block refresh leaves the file intact when a step fails" t_managed_block_refresh_leaves_the_file_intact_when_a_step_fails
   run "git hooks respect a global hooksPath" t_enable_git_hooks_respects_a_global_hooks_path
   printf '\nPrivate overlay\n'
   run "overlay restores without overwriting, owner-only" t_private_overlay_restores_without_overwriting
   run "overlay restore skips paths behind symlinks" t_private_overlay_restore_skips_paths_behind_symlinks
   run "snapshot copies clean files, skips credentials" t_snapshot_copies_clean_files_and_skips_credentials
+  run "snapshot keeps files a global ignore would hide" t_snapshot_keeps_files_that_a_global_ignore_would_hide
   run "snapshot refuses an overlay inside the repo" t_snapshot_refuses_an_overlay_inside_the_public_repo
   run "snapshot never writes through symlinks in the overlay" t_snapshot_never_writes_through_symlinks_in_the_overlay
   printf '\nDoctor\n'
@@ -991,6 +1185,9 @@ main(){
   run "dirty legacy symlink is left alone" t_install_leaves_a_dirty_legacy_symlink_alone
   run "links owned by another clone are not repointed" t_install_never_repoints_links_owned_by_another_clone
   run "failing package installs never block the install" t_install_survives_failing_package_installs
+  run "a failed clone still enables hooks and links the rest" t_install_continues_after_a_failed_clone_and_still_enables_hooks
+  run "hooks are enabled before a step that aborts" t_install_enables_hooks_before_a_step_that_aborts
+  run "apt failures warn instead of aborting" t_apt_setup_warns_instead_of_aborting_when_apt_fails
   run "partial Oh My Zsh directory is repaired" t_oh_my_zsh_partial_directory_is_repaired_keeping_custom_content
   run "incomplete Spaceship directory moved aside, theme linked" t_spaceship_incomplete_directory_is_moved_aside_and_the_theme_is_linked
   run "missing Neovim is a warning, not an abort" t_install_neovim_missing_is_a_warning_not_an_abort
