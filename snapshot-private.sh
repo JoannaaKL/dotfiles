@@ -102,7 +102,7 @@ snapshot_brewfile(){
 }
 
 main(){
-  local arg
+  local arg repo_physical
   for arg in "$@"; do
     case "$arg" in
       --dry-run)     DRY_RUN=1 ;;
@@ -112,9 +112,10 @@ main(){
     esac
   done
   init_homebrew || true
-  DEST="$(private_overlay_dir)"
+  repo_physical="$(cd "$SCRIPT_DIR" && pwd -P)"
+  DEST="$(physical_path "$(private_overlay_dir)")" || exit 1
   case "$DEST/" in
-    "$SCRIPT_DIR"/*) err "$DEST is inside the public dotfiles repo; choose a separate private location"; exit 1 ;;
+    "$repo_physical"/*) err "$DEST is inside the public dotfiles repo ($repo_physical); choose a separate private location"; exit 1 ;;
   esac
   section "Snapshot into $DEST"
   if (( ! DRY_RUN )); then
