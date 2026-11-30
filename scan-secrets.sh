@@ -46,6 +46,13 @@ read -r -d '' HYGIENE_RULES <<'EOF' || true
 hardcoded-home-path@@/Users/[A-Za-z0-9._-]+/
 EOF
 
+# A netrc entry may put machine, login and password on separate lines, which no single-line
+# rule above can see. A file that has all three tokens is reported at each password token;
+# values containing placeholder characters (<token>, $VAR, %s, {{ }}) are not.
+NETRC_MACHINE='(^|[[:space:]])machine[[:space:]]+[^[:space:]]+'
+NETRC_LOGIN='(^|[[:space:]])login[[:space:]]+[^[:space:]]+'
+NETRC_PASSWORD="(^|[[:space:]])password[[:space:]]+[^<>\$%{}[:space:]\"'\`]+"
+
 usage(){ awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "${BASH_SOURCE[0]}"; }
 
 fail_scan(){ printf 'scan-secrets: %s\n' "$*" >&2; exit 2; }
@@ -59,10 +66,18 @@ report(){
   FINDINGS=$((FINDINGS + 1))
 }
 
+# hit_location <git grep hit> <cut fields>: "file:line", or "<short sha> file:line" for a commit.
+hit_location(){
+  local location
+  location="$(printf '%s' "$1" | cut -d: -f"$2")"
+  if [[ "$2" == 1-3 ]]; then location="${location:0:8} ${location#*:}"; fi
+  printf '%s' "$location"
+}
+
 # scan_rule <label> <regex> <cut fields> [git grep args...]: report file:line for every
 # match that lacks the allow marker. git grep status 1 means no match; above 1 is an error.
 scan_rule(){
-  local label="$1" regex="$2" fields="$3" flags="-nIE" out hit location rc=0
+  local label="$1" regex="$2" fields="$3" flags="-nIE" out hit rc=0
   shift 3
   case "$label" in i:*) flags="-nIEi"; label="${label#i:}" ;; esac
   out="$(git grep "$flags" -e "$regex" "$@" 2>/dev/null)" || rc=$?
@@ -73,9 +88,28 @@ scan_rule(){
   esac
   while IFS= read -r hit; do
     if [[ "$hit" == *"$ALLOW_MARKER"* ]]; then continue; fi
-    location="$(printf '%s' "$hit" | cut -d: -f"$fields")"
-    if [[ "$fields" == 1-3 ]]; then location="${location:0:8} ${location#*:}"; fi
-    report "$location" "$label"
+    report "$(hit_location "$hit" "$fields")" "$label"
+  done <<< "$out"
+}
+
+# scan_netrc_split <cut fields> [git grep args...]: --all-match keeps only files that have a
+# machine, a login and a password token, and prints every such line, so only the password
+# lines are reported.
+scan_netrc_split(){
+  local fields="$1" out hit content rc=0
+  shift
+  out="$(git grep -nIE --all-match -e "$NETRC_MACHINE" -e "$NETRC_LOGIN" -e "$NETRC_PASSWORD" "$@" 2>/dev/null)" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) return 0 ;;
+    *) fail_scan "git grep failed for rule 'netrc-password' (invalid pattern or git error)" ;;
+  esac
+  while IFS= read -r hit; do
+    if [[ "$hit" == *"$ALLOW_MARKER"* ]]; then continue; fi
+    content="$(printf '%s' "$hit" | cut -d: -f"$(( ${fields##*[,-]} + 1 ))-")"
+    if grep -qE -e "$NETRC_PASSWORD" <<< "$content"; then
+      report "$(hit_location "$hit" "$fields")" netrc-password
+    fi
   done <<< "$out"
 }
 
@@ -131,6 +165,7 @@ check_paths_from(){
 
 scan_tracked(){
   apply_rules "$SECRET_RULES" 1,2
+  scan_netrc_split 1,2
   apply_rules "$HYGIENE_RULES" 1,2
   apply_rules "$(denylist_rules)" 1,2
   check_paths_from git ls-files -z
@@ -140,6 +175,7 @@ scan_tracked(){
 # at the right index for partial commits, so it is left untouched.
 scan_staged(){
   apply_rules "$SECRET_RULES" 1,2 --cached
+  scan_netrc_split 1,2 --cached
   apply_rules "$HYGIENE_RULES" 1,2 --cached
   apply_rules "$(denylist_rules)" 1,2 --cached
   check_paths_from git diff --cached --name-only --diff-filter=ACMR -z
@@ -148,6 +184,7 @@ scan_staged(){
 # Snapshots, not diffs: merges and renames are covered, and each commit is searched in full.
 scan_commit_chunk(){
   apply_rules "$SECRET_RULES" 1-3 "$@"
+  scan_netrc_split 1-3 "$@"
   apply_rules "$(denylist_rules)" 1-3 "$@"
 }
 
@@ -162,6 +199,33 @@ scan_history(){
   done <<< "$commits"
   if (( ${#chunk[@]} > 0 )); then scan_commit_chunk "${chunk[@]}"; fi
   check_paths_from git log --name-only --format= -z "${revs[@]}"
+}
+
+# file_matches <regex> <file>: succeeds when a line matches and fails when none does; any
+# other grep status fails the scan.
+file_matches(){
+  local rc=0
+  grep -qIE -e "$1" -- "$2" 2>/dev/null || rc=$?
+  case "$rc" in
+    0|1) return "$rc" ;;
+    *) fail_scan "grep failed on $2" ;;
+  esac
+}
+
+# scan_netrc_split_file <file>: the --path counterpart of scan_netrc_split.
+scan_netrc_split_file(){
+  local file="$1" out hit rc=0
+  if ! file_matches "$NETRC_MACHINE" "$file" || ! file_matches "$NETRC_LOGIN" "$file"; then return 0; fi
+  out="$(grep -nIE -e "$NETRC_PASSWORD" -- "$file" 2>/dev/null)" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) return 0 ;;
+    *) fail_scan "grep failed for rule 'netrc-password' on $file" ;;
+  esac
+  while IFS= read -r hit; do
+    if [[ "$hit" == *"$ALLOW_MARKER"* ]]; then continue; fi
+    report "$file:${hit%%:*}" netrc-password
+  done <<< "$out"
 }
 
 scan_paths(){
@@ -185,6 +249,7 @@ scan_paths(){
         report "$file:${hit%%:*}" "$label"
       done <<< "$out"
     done <<< "$SECRET_RULES"
+    scan_netrc_split_file "$file"
   done
 }
 

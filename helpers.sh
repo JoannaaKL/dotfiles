@@ -134,7 +134,8 @@ managed_block(){
       printf 'if [[ -r "%s" ]]; then source "%s"; else print -u2 "dotfiles: %s not found; run install.sh from your clone"; fi\n' "$ref" "$ref" "$ref"
       ;;
     git)
-      printf '[include]\n\tpath = %s\n' "$ref"
+      # Quoted so a '#' or ';' in the clone path is not read as the start of a comment.
+      printf '[include]\n\tpath = "%s"\n' "$ref"
       ;;
   esac
   printf '%s\n' "$WRAPPER_END"
@@ -284,6 +285,12 @@ ensure_goproxy_netrc(){
     log "goproxy netrc entry detected; skipping update"
     return 0
   fi
+  # secure_file leaves a symlink's target alone, so appending a token through it could put it
+  # in a file with looser permissions, or in a repository.
+  if [[ -L "$netrc_path" ]]; then
+    warn "$netrc_path is a symlink; not adding the goproxy entry (add it to the link target yourself)"
+    return 0
+  fi
   (
     umask 077
     if [[ -s "$netrc_path" && -n "$(tail -c 1 "$netrc_path")" ]]; then printf '\n' >> "$netrc_path"; fi
@@ -380,11 +387,27 @@ physical_path(){
   printf '%s' "${tail:-/}"
 }
 
+# symlink_below <base> <relative path>: prints the first component of base/relative that is a
+# symlink (the last one included) and succeeds, or fails when there is none. Copying through a
+# symlink would write outside the tree the caller means to write to.
+symlink_below(){
+  local current="$1" rest="$2" part
+  while [[ -n "$rest" ]]; do
+    part="${rest%%/*}"
+    if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+    if [[ -z "$part" ]]; then continue; fi
+    current="$current/$part"
+    if [[ -L "$current" ]]; then printf '%s' "$current"; return 0; fi
+  done
+  return 1
+}
+
 # restore_private_overlay: copy files from the overlay's home/ tree into $HOME where the
 # target does not exist yet, owner-only (600, or 700 for files that are executable in the
-# overlay). Nothing is overwritten or symlinked.
+# overlay). Nothing is overwritten or symlinked, and a path behind a symlinked directory is
+# skipped so a file cannot land somewhere the overlay did not intend.
 restore_private_overlay(){
-  local overlay rel dest count=0
+  local overlay rel dest link count=0
   overlay="$(private_overlay_dir)"
   if [[ ! -d "$overlay/home" ]]; then
     log "No private overlay at $overlay (optional, see README)"
@@ -395,6 +418,10 @@ restore_private_overlay(){
     dest="$HOME/$rel"
     if [[ -e "$dest" || -L "$dest" ]]; then
       log "Keeping existing $dest"
+      continue
+    fi
+    if link="$(symlink_below "$HOME" "$rel")"; then
+      warn "Skipping $dest: $link is a symlink"
       continue
     fi
     mkdir -p "$(dirname "$dest")"
