@@ -457,6 +457,23 @@ t_scan_finds_credentials_in_binary_files(){
   assert_status 1 ./scan-secrets.sh --path blob.bin
 }
 
+# Content rules cover the whole index, so file names must too: a forbidden file committed
+# earlier with the hooks bypassed stays in every later snapshot.
+t_scan_staged_checks_every_indexed_file_name(){
+  new_repo "$WORK/s16"
+  cd "$WORK/s16"
+  : > .netrc
+  git add -f .netrc
+  git commit -q -m "forbidden file committed with the hooks bypassed"
+  printf 'unrelated\n' > notes.txt
+  git add notes.txt
+  local out
+  if out="$(./scan-secrets.sh --staged 2>&1)"; then echo "a forbidden file kept in the index was not flagged"; return 1; fi
+  assert_contains "$out" ".netrc [forbidden-filename]"
+  git rm -q --cached .netrc
+  ./scan-secrets.sh --staged
+}
+
 # ------------- Hooks -------------
 t_pre_commit_hook_blocks_secrets_and_allows_clean_commits(){
   new_repo "$WORK/h1"
@@ -756,6 +773,15 @@ t_private_overlay_restore_skips_paths_behind_symlinks(){
   ln -s "$WORK/missing-dir" "$HOME/.config"
   DOTFILES_PRIVATE="$overlay" restore_private_overlay >/dev/null 2>&1
   assert_missing "$WORK/missing-dir"
+
+  fresh_dir "$WORK/ssh-target"
+  chmod 755 "$WORK/ssh-target"
+  ln -s "$WORK/ssh-target" "$HOME/.ssh"
+  mkdir -p "$overlay/home/.ssh"
+  printf 'Host example\n' > "$overlay/home/.ssh/config"
+  DOTFILES_PRIVATE="$overlay" restore_private_overlay >/dev/null 2>&1
+  assert_missing "$WORK/ssh-target/config"
+  assert_eq "$(file_mode "$WORK/ssh-target")" 755
 }
 
 t_wrap_replaces_dangling_links_and_protects_malformed_files(){
@@ -866,6 +892,52 @@ t_snapshot_keeps_files_that_a_global_ignore_would_hide(){
   PATH="$WORK/stubs:$PATH" DOTFILES_PRIVATE="$overlay" "$ROOT/snapshot-private.sh" >/dev/null 2>&1
   assert_eq "$(cat "$overlay/.gitignore")" "$before"
   assert_eq "$(grep -c 'zshrc.local' "$overlay/.gitignore")" 1
+}
+
+t_snapshot_never_writes_through_a_symlinked_gitignore(){
+  use_home snapshot-ignore-link
+  cp "$ROOT/.gitignore_global" "$HOME/.gitignore"
+  git config --global core.excludesfile "$HOME/.gitignore"
+  printf 'export A=1\n' > "$HOME/.zshrc.local"
+  local overlay="$WORK/snap-ign-link" out
+  fresh_dir "$overlay"
+  printf 'victim\n' > "$WORK/ign-victim"
+  ln -s "$WORK/ign-victim" "$overlay/.gitignore"
+  out="$(PATH="$WORK/stubs:$PATH" DOTFILES_PRIVATE="$overlay" "$ROOT/snapshot-private.sh" 2>&1)"
+  assert_eq "$(cat "$WORK/ign-victim")" victim
+  assert_contains "$out" "symlink"
+  rm "$overlay/.gitignore"
+  ln -s "$WORK/ign-not-created" "$overlay/.gitignore"
+  PATH="$WORK/stubs:$PATH" DOTFILES_PRIVATE="$overlay" "$ROOT/snapshot-private.sh" >/dev/null 2>&1
+  assert_missing "$WORK/ign-not-created"
+}
+
+# The snapshot only adds and updates files, so an overlay file whose source is gone would be
+# restored onto the next Mac as it was. It is listed, never deleted.
+t_snapshot_reports_overlay_files_it_did_not_refresh(){
+  use_home snapshot-stale
+  mkdir -p "$HOME/.ssh" "$HOME/.copilot/skills/demo"
+  printf 'Host example\n' > "$HOME/.ssh/config"
+  printf 'export A=1\n' > "$HOME/.zshrc.local"
+  printf 'skill\n' > "$HOME/.copilot/skills/demo/SKILL.md"
+  local overlay="$WORK/snap-stale" out
+  PATH="$WORK/stubs:$PATH" DOTFILES_PRIVATE="$overlay" "$ROOT/snapshot-private.sh" --with-skills >/dev/null 2>&1
+  assert_exists "$overlay/home/.ssh/config"
+  assert_exists "$overlay/home/.copilot/skills/demo/SKILL.md"
+  rm "$HOME/.ssh/config" "$HOME/.copilot/skills/demo/SKILL.md"
+  out="$(PATH="$WORK/stubs:$PATH" DOTFILES_PRIVATE="$overlay" "$ROOT/snapshot-private.sh" --with-skills 2>&1)"
+  assert_contains "$out" "Not refreshed: $overlay/home/.ssh/config"
+  assert_contains "$out" "Not refreshed: $overlay/home/.copilot/skills/demo/SKILL.md"
+  assert_lacks "$out" "Not refreshed: $overlay/home/.zshrc.local"
+  assert_exists "$overlay/home/.ssh/config"
+  assert_exists "$overlay/home/.copilot/skills/demo/SKILL.md"
+  out="$(PATH="$WORK/stubs:$PATH" DOTFILES_PRIVATE="$overlay" "$ROOT/snapshot-private.sh" 2>&1)"
+  assert_contains "$out" "Not refreshed: $overlay/home/.ssh/config"
+  assert_lacks "$out" "skills/demo"
+  out="$(PATH="$WORK/stubs:$PATH" DOTFILES_PRIVATE="$overlay" "$ROOT/snapshot-private.sh" --dry-run 2>&1)"
+  assert_contains "$out" "Not refreshed: $overlay/home/.ssh/config"
+  assert_lacks "$out" "Not refreshed: $overlay/home/.zshrc.local"
+  assert_exists "$overlay/home/.ssh/config"
 }
 
 t_snapshot_refuses_an_overlay_inside_the_public_repo(){
@@ -1121,6 +1193,20 @@ t_install_neovim_missing_is_a_warning_not_an_abort(){
   assert_missing "$HOME/.config/nvim"
 }
 
+t_install_neovim_leaves_a_symlinked_config_alone(){
+  use_home nvim-link
+  use_helpers "$ROOT"
+  mkdir -p "$HOME/.config"
+  ln -s "$WORK/nvim-dangling" "$HOME/.config/nvim"
+  PATH="$WORK/stubs:$PATH" install_neovim >/dev/null 2>&1
+  assert_missing "$WORK/nvim-dangling"
+  rm "$HOME/.config/nvim"
+  fresh_dir "$WORK/nvim-target"
+  ln -s "$WORK/nvim-target" "$HOME/.config/nvim"
+  PATH="$WORK/stubs:$PATH" install_neovim >/dev/null 2>&1
+  assert_empty "$(find "$WORK/nvim-target" -mindepth 1)"
+}
+
 main(){
   make_stubs
   if (( $# > 0 )); then
@@ -1149,6 +1235,7 @@ main(){
   run "history flags a removed credential file name" t_scan_history_flags_forbidden_filenames_even_after_removal
   run "history flags a credential file added by a merge" t_scan_history_flags_a_forbidden_file_introduced_by_a_merge
   run "binary files are scanned as text" t_scan_finds_credentials_in_binary_files
+  run "staged scan checks every indexed file name" t_scan_staged_checks_every_indexed_file_name
   printf '\nHooks\n'
   run "pre-commit blocks secrets, allows clean commits" t_pre_commit_hook_blocks_secrets_and_allows_clean_commits
   run "pre-push blocks a secret added then removed" t_pre_push_hook_blocks_a_secret_added_then_removed
@@ -1175,6 +1262,8 @@ main(){
   run "overlay restore skips paths behind symlinks" t_private_overlay_restore_skips_paths_behind_symlinks
   run "snapshot copies clean files, skips credentials" t_snapshot_copies_clean_files_and_skips_credentials
   run "snapshot keeps files a global ignore would hide" t_snapshot_keeps_files_that_a_global_ignore_would_hide
+  run "snapshot never writes through a symlinked .gitignore" t_snapshot_never_writes_through_a_symlinked_gitignore
+  run "snapshot reports overlay files it did not refresh" t_snapshot_reports_overlay_files_it_did_not_refresh
   run "snapshot refuses an overlay inside the repo" t_snapshot_refuses_an_overlay_inside_the_public_repo
   run "snapshot never writes through symlinks in the overlay" t_snapshot_never_writes_through_symlinks_in_the_overlay
   printf '\nDoctor\n'
@@ -1191,6 +1280,7 @@ main(){
   run "partial Oh My Zsh directory is repaired" t_oh_my_zsh_partial_directory_is_repaired_keeping_custom_content
   run "incomplete Spaceship directory moved aside, theme linked" t_spaceship_incomplete_directory_is_moved_aside_and_the_theme_is_linked
   run "missing Neovim is a warning, not an abort" t_install_neovim_missing_is_a_warning_not_an_abort
+  run "a symlinked Neovim config is left alone" t_install_neovim_leaves_a_symlinked_config_alone
   printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
   (( FAILED == 0 ))
 }

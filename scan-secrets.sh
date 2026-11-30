@@ -178,14 +178,15 @@ scan_tracked(){
   check_paths_from git ls-files -z
 }
 
-# The whole index is scanned, which is what a commit will contain. Git points GIT_INDEX_FILE
-# at the right index for partial commits, so it is left untouched.
+# The whole index is scanned, content and file names, which is what a commit will contain: a
+# forbidden file committed earlier with the hooks bypassed stays in every later snapshot. Git
+# points GIT_INDEX_FILE at the right index for partial commits, so it is left untouched.
 scan_staged(){
   apply_rules "$SECRET_RULES" 1,2 --cached
   scan_netrc_split 1,2 --cached
   apply_rules "$HYGIENE_RULES" 1,2 --cached
   apply_rules "$(denylist_rules)" 1,2 --cached
-  check_paths_from git diff --cached --name-only --diff-filter=ACMR -z
+  check_paths_from git ls-files -z
 }
 
 # Snapshots, not diffs: merges and renames are covered, and each commit is searched in full.

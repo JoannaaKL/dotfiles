@@ -77,16 +77,16 @@ copy_if_clean(){
   else
     mkdir -p "$(dirname "$dest_file")"
     cp -p "$source_file" "$dest_file"
-    COPIED_RELS+=("${dest_file#"$DEST"/}")
     log "Copied $source_file"
   fi
+  COPIED_RELS+=("${dest_file#"$DEST"/}")
   COPIED=$((COPIED + 1))
 }
 
 # unignore_copied: a global ignore file (the one this repo ships lists .zshrc.local) would make
 # a plain "git add -A" in the overlay skip files that were just copied, and a wiped Mac would
 # lose them. An exception per file in the overlay's own .gitignore outranks core.excludesFile
-# and travels with the repository.
+# and travels with the repository. A symlinked .gitignore is never written through.
 unignore_copied(){
   local rel rc ignore_file="$DEST/.gitignore"
   (( ${#COPIED_RELS[@]} > 0 )) || return 0
@@ -98,6 +98,10 @@ unignore_copied(){
       0) ;;
       *) warn "Could not check whether $rel is ignored in $DEST"; continue ;;
     esac
+    if [[ -L "$ignore_file" ]]; then
+      warn "$rel is ignored in $DEST and $ignore_file is a symlink, so no exception was written; add the file with: git -C '$DEST' add -f '$rel'"
+      continue
+    fi
     if [[ ! -f "$ignore_file" ]]; then
       printf '# Written by snapshot-private.sh: a global ignore file must not hide files this overlay carries.\n' > "$ignore_file"
     fi
@@ -110,6 +114,36 @@ unignore_copied(){
       log "Un-ignored $rel in the overlay (a global ignore file lists it)"
     fi
   done
+}
+
+# refreshed <path relative to the overlay>: this run copied it, or with --dry-run would have.
+refreshed(){
+  local want="$1" rel
+  (( ${#COPIED_RELS[@]} > 0 )) || return 1
+  for rel in "${COPIED_RELS[@]}"; do
+    if [[ "$rel" == "$want" ]]; then return 0; fi
+  done
+  return 1
+}
+
+# report_stale: the snapshot only adds and updates files, so an overlay file whose source is
+# gone, became a symlink or was skipped above would be restored onto the next Mac as it was.
+# It is listed and never deleted, because the overlay may hold the only other copy.
+report_stale(){
+  local rel file
+  for rel in "${SNAPSHOT_FILES[@]}"; do
+    [[ -e "$DEST/home/$rel" || -L "$DEST/home/$rel" ]] || continue
+    if ! refreshed "home/$rel"; then
+      warn "Not refreshed: $DEST/home/$rel is in the overlay but this run did not copy it (its source is missing or was skipped above). If it is obsolete, delete it from the overlay and commit the removal."
+    fi
+  done
+  if (( WITH_SKILLS )) && [[ -d "$DEST/home/.copilot/skills" ]]; then
+    while IFS= read -r -d '' file; do
+      if ! refreshed "${file#"$DEST"/}"; then
+        warn "Not refreshed: $file is in the overlay but this run did not copy it (the skill file is gone here or was skipped above). If it is obsolete, delete it from the overlay and commit the removal."
+      fi
+    done < <(find "$DEST/home/.copilot/skills" -type f -print0)
+  fi
 }
 
 snapshot_files(){
@@ -175,7 +209,8 @@ main(){
   snapshot_files
   if (( WITH_SKILLS )); then snapshot_skills; fi
   snapshot_brewfile
-  unignore_copied
+  if (( ! DRY_RUN )); then unignore_copied; fi
+  report_stale
   log "$COPIED file(s) copied, $SKIPPED skipped"
   if (( ! DRY_RUN )); then
     log "Review: git -C '$DEST' status && git -C '$DEST' diff"

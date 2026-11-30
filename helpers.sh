@@ -451,7 +451,7 @@ restore_private_overlay(){
     count=$((count + 1))
     log "Restored $dest"
   done < <(cd "$overlay/home" && find . -type f -print0)
-  if [[ -d "$HOME/.ssh" ]]; then chmod 700 "$HOME/.ssh"; fi
+  if [[ -d "$HOME/.ssh" ]]; then secure_file "$HOME/.ssh" 700; fi
   log "Restored $count file(s) from $overlay"
 }
 
@@ -500,6 +500,12 @@ install_neovim(){
   section "Configuring Neovim"
   if ! command -v nvim >/dev/null 2>&1; then
     warn "Neovim is not installed (see the package step above); skipping its config. Re-run install.sh after installing it."
+    return 0
+  fi
+  # A symlinked config directory is the user's own arrangement; writing into it could change
+  # another repository, and mkdir -p fails on a dangling link.
+  if [[ -L "$HOME/.config/nvim" ]]; then
+    log "$HOME/.config/nvim is a symlink; leaving the Neovim config alone"
     return 0
   fi
   if [[ ! -f "$HOME/.config/nvim/init.lua" && ! -f "$HOME/.config/nvim/init.vim" ]]; then
