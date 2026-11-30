@@ -49,6 +49,18 @@ SNAPSHOT_FILES=(
 
 usage(){ awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "${BASH_SOURCE[0]}"; }
 
+# inside_repo <path> <repository>: true when the path is the repository or below it. Directories
+# are compared with -ef (same device and inode), because on a case-insensitive volume, the macOS
+# default, a differently cased spelling of the same path is not the same string.
+inside_repo(){
+  local candidate="$1" repository="$2"
+  while :; do
+    if [[ -e "$candidate" && "$candidate" -ef "$repository" ]]; then return 0; fi
+    if [[ "$candidate" == / || "$candidate" == . ]]; then return 1; fi
+    candidate="$(dirname "$candidate")"
+  done
+}
+
 # copy_if_clean <source file> <destination file>
 copy_if_clean(){
   local source_file="$1" dest_file="$2" findings link
@@ -105,7 +117,11 @@ unignore_copied(){
     if [[ ! -f "$ignore_file" ]]; then
       printf '# Written by snapshot-private.sh: a global ignore file must not hide files this overlay carries.\n' > "$ignore_file"
     fi
-    grep -qxF "!/$rel" "$ignore_file" || printf '!/%s\n' "$rel" >> "$ignore_file"
+    if ! grep -qxF "!/$rel" "$ignore_file"; then
+      # An existing file may not end in a newline; appending would glue the exception onto its last rule.
+      if [[ -s "$ignore_file" && -n "$(tail -c 1 "$ignore_file")" ]]; then printf '\n' >> "$ignore_file"; fi
+      printf '!/%s\n' "$rel" >> "$ignore_file"
+    fi
     rc=0
     git -C "$DEST" check-ignore -q -- "$rel" || rc=$?
     if (( rc == 0 )); then
@@ -194,9 +210,10 @@ main(){
   init_homebrew || true
   repo_physical="$(cd "$SCRIPT_DIR" && pwd -P)"
   DEST="$(physical_path "$(private_overlay_dir)")" || exit 1
-  case "$DEST/" in
-    "$repo_physical"/*) err "$DEST is inside the public dotfiles repo ($repo_physical); choose a separate private location"; exit 1 ;;
-  esac
+  if inside_repo "$DEST" "$repo_physical"; then
+    err "$DEST is inside the public dotfiles repo ($repo_physical); choose a separate private location"
+    exit 1
+  fi
   if link="$(symlink_below "$DEST" home)"; then
     err "$link is a symlink; the overlay's home/ must be a real directory inside $DEST"
     exit 1

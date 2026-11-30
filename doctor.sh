@@ -53,7 +53,7 @@ symlink_target_is_dirty(){
 
 check_links(){
   section "Deployed files"
-  local pair src dst current entry name kind target expected actual
+  local pair src dst current entry name kind target expected actual loaded
   for pair in "${LINKED_DOTFILES[@]}"; do
     src="$SCRIPT_DIR/${pair%%:*}"
     dst="$HOME/${pair#*:}"
@@ -86,7 +86,12 @@ check_links(){
       elif [[ "$actual" == "$expected" ]]; then
         pass "$target loads $name from this clone"
       else
-        caution "$target loads $name from a different clone (run install.sh to refresh)"
+        loaded="$(managed_block_target "$kind" "$target")" || loaded=""
+        if [[ -n "$loaded" && -f "$loaded" ]]; then
+          caution "$target loads $name from another clone that still exists ($loaded); DOTFILES_FORCE=1 ./install.sh loads this one instead"
+        else
+          caution "$target loads $name from a clone that is gone (run install.sh to refresh)"
+        fi
       fi
     else
       caution "$target is missing (run install.sh)"
