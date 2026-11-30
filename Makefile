@@ -1,4 +1,4 @@
-.PHONY: lint shellcheck secrets install
+.PHONY: lint shellcheck secrets test doctor hooks install
 
 lint: shellcheck secrets
 	@echo "All checks passed."
@@ -9,16 +9,21 @@ shellcheck:
 		if [ -f "$$file" ] && { case "$$file" in *.sh) true ;; *) head -1 "$$file" | grep -qE '^#!.*bash' ;; esac; }; then \
 			printf '%s\n' "$$file"; \
 		fi; \
-	done | sort -u | xargs shellcheck --severity=style
+	done | sort -u | xargs shellcheck -x --severity=style
 
 secrets:
-	@echo "Checking tracked files for GitHub tokens..."
-	@files="$$(git grep -lE '(gh[pousr]|github_pat)_[[:alnum:]_]{20,}' -- . || true)"; \
-	if [ -n "$$files" ]; then \
-		echo "Potential GitHub token found in tracked files:" >&2; \
-		printf '%s\n' "$$files" >&2; \
-		exit 1; \
-	fi
+	@echo "Scanning tracked files for credentials and machine-specific paths..."
+	@./scan-secrets.sh --tracked
+
+test:
+	@./tests/run.sh
+
+doctor:
+	@./doctor.sh
+
+hooks:
+	@git config --local core.hooksPath .githooks
+	@echo "Git hooks enabled (.githooks)"
 
 install:
 	@./install.sh

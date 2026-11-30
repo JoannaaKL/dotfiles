@@ -1,0 +1,19 @@
+# Machine-local zsh config, sourced at the end of the shared .zshrc.
+# install.sh copies this to ~/.zshrc.local (mode 600) once and never overwrites it.
+# The file is not tracked: put employer-specific hosts here, never real tokens.
+# Keep secrets in a password manager (for example 1Password) and read them on demand.
+
+# Go private module proxy (get the values from your organisation's docs).
+# export GOPROXY=https://proxy.example.com/mod,https://proxy.golang.org,direct
+# export GONOSUMDB='github.com/your-org/*'
+# Host that install.sh adds to ~/.netrc when GITHUB_TOKEN is set in the environment.
+# export GOPROXY_NETRC_HOST=proxy.example.com
+
+# JetBrains license server (internal).
+# export JETBRAINS_LICENSE_SERVER=https://license.example.com
+
+# Package mirrors required on a corporate network.
+# export UV_DEFAULT_INDEX=https://packages.example.com/pypi/simple/
+
+# Where skills that save results write their output.
+# export SAVE_RESULTS_DIR="$HOME/Documents/results"

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Blocks a commit whose index contains credentials or machine-specific data.
+set -euo pipefail
+
+scanner="$(git rev-parse --show-toplevel)/scan-secrets.sh"
+[[ -x "$scanner" ]] || exit 0
+exec "$scanner" --staged
