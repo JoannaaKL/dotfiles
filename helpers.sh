@@ -1,97 +1,421 @@
 #!/usr/bin/env bash
-set -euo pipefail
-IFS=$'\n\t'
+#
+# Shared helpers, sourced by install.sh, doctor.sh, snapshot-private.sh and
+# tests/run.sh. The sourcing script owns `set -euo pipefail` and IFS and must
+# set SCRIPT_DIR to the dotfiles clone. Written for macOS bash 3.2 and Linux.
 
-# Helper functions for dotfiles installation
 ALREADY_INSTALLED_MSG="is already installed"
 
-log_helpers(){ printf "[helpers] %s\n" "$*"; }
+# ------------- Logging -------------
+log(){ printf "\033[1;34m[dotfiles]\033[0m %s\n" "$*"; }
+warn(){ printf "\033[1;33m[warn]\033[0m %s\n" "$*"; }
+err(){ printf "\033[1;31m[err]\033[0m %s\n" "$*" >&2; }
+section(){ printf "\n\033[1;32m== %s ==\033[0m\n" "$*"; }
 
-# Generic install wrapper: install_if_missing <binary> <command...>
-install_if_missing(){
-    local bin="$1"; shift
-    if command -v "$bin" >/dev/null 2>&1; then
-        log_helpers "$bin $ALREADY_INSTALLED_MSG"
-        return 0
+# ------------- What gets deployed -------------
+# "<path in repo>:<path in $HOME>": shared, read-only config, symlinked.
+# The global ignore file is deployed as ~/.gitignore (core.excludesfile) so the
+# repo's own .gitignore can stay repo-local.
+# shellcheck disable=SC2034  # Read by install.sh and doctor.sh, which source this file.
+LINKED_DOTFILES=(
+  ".gitmessage:.gitmessage"
+  ".gitignore_global:.gitignore"
+  ".tmux.conf:.tmux.conf"
+  ".spaceship.zsh:.spaceship.zsh"
+)
+# "<name>:<kind>": regular, untracked files in $HOME that load the shared file
+# from the repo. Tool installers that append to ~/.zshrc or run
+# `git config --global` write to these local files, never to the tracked ones.
+# shellcheck disable=SC2034  # Read by install.sh and doctor.sh, which source this file.
+WRAPPED_DOTFILES=(".zshrc:zsh" ".gitconfig:git")
+
+# ------------- Platform and permissions -------------
+is_macos(){ [[ "$(uname -s)" == Darwin ]]; }
+
+# Put an installed Homebrew on PATH. A fresh shell may not have it yet.
+init_homebrew(){
+  command -v brew >/dev/null 2>&1 && return 0
+  local candidate
+  for candidate in /opt/homebrew/bin/brew /usr/local/bin/brew /home/linuxbrew/.linuxbrew/bin/brew; do
+    if [[ -x "$candidate" ]]; then
+      eval "$("$candidate" shellenv)"
+      return 0
     fi
-    log_helpers "Installing $bin"
-    "$@"
+  done
+  return 1
 }
 
-codespaces_install_shellcheck(){
-    local scversion="v0.10.0" # pinned for reproducibility
-    if command -v shellcheck >/dev/null 2>&1; then
-        log_helpers "shellcheck $ALREADY_INSTALLED_MSG"; return 0; fi
-    local url="https://github.com/koalaman/shellcheck/releases/download/${scversion}/shellcheck-${scversion}.linux.x86_64.tar.xz"
-    (
-      local tmpdir
-      tmpdir="$(mktemp -d)"
-      trap 'rm -rf "$tmpdir"' EXIT
-      curl -fsSL "$url" | tar -xJ -C "$tmpdir"
-      sudo install -m 0755 "$tmpdir/shellcheck-${scversion}/shellcheck" /usr/local/bin/shellcheck
-    )
-    shellcheck --version
+require_homebrew(){
+  init_homebrew && return 0
+  err "Homebrew is required. Install it from https://brew.sh, then re-run:"
+  # shellcheck disable=SC2016  # Printed for the user to run, not expanded here.
+  err '  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
+  return 1
 }
 
-local_install_shellcheck(){
-    if command -v shellcheck >/dev/null 2>&1; then
-        log_helpers "shellcheck $ALREADY_INSTALLED_MSG"; return 0; fi
-    if command -v brew >/dev/null 2>&1; then
-        brew install shellcheck
+# Octal mode of a file, on BSD (macOS) and GNU (Linux) stat.
+file_mode(){ stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+
+# secure_file <path> [mode]: tighten a credential-bearing file. Symlinks are left alone
+# so the permissions of an unexpected target are never changed.
+secure_file(){
+  local path="$1" mode="${2:-600}"
+  [[ -e "$path" || -L "$path" ]] || return 0
+  if [[ -L "$path" ]]; then
+    warn "$path is a symlink; not changing permissions (check that its target is mode $mode)"
+    return 0
+  fi
+  [[ "$(file_mode "$path")" == "$mode" ]] && return 0
+  chmod "$mode" "$path" || { err "Could not chmod $mode $path"; return 1; }
+  log "Set $path to mode $mode"
+}
+
+# ------------- Linking -------------
+# safe_link <source> <target>: symlink target -> source without destroying anything.
+#   missing or dangling target: link it
+#   already linked: nothing
+#   symlink elsewhere (for example another clone): leave it unless DOTFILES_FORCE=1
+#   regular file or directory: back it up to <target>.bak.<timestamp> first
+safe_link(){
+  local source_path="$1" target_path="$2" current backup
+  [[ -e "$source_path" ]] || { warn "Skipping missing $source_path"; return 0; }
+  if [[ -L "$target_path" ]]; then
+    current="$(readlink "$target_path")"
+    if [[ "$current" == "$source_path" ]]; then
+      log "$(basename "$target_path") already linked"
+      return 0
+    fi
+    if [[ -e "$target_path" && "${DOTFILES_FORCE:-}" != 1 ]]; then
+      warn "$target_path already links to $current; leaving it (DOTFILES_FORCE=1 to repoint)"
+      return 0
+    fi
+  elif [[ -e "$target_path" ]]; then
+    backup="${target_path}.bak.$(date +%Y%m%d%H%M%S)"
+    mv "$target_path" "$backup"
+    log "Backed up $target_path -> $backup"
+  fi
+  mkdir -p "$(dirname "$target_path")"
+  ln -sfn "$source_path" "$target_path"
+  log "Linked $target_path -> $source_path"
+}
+
+# ------------- Local wrapper files (~/.zshrc, ~/.gitconfig) -------------
+WRAPPER_BEGIN="# >>> dotfiles (managed) >>>"
+WRAPPER_END="# <<< dotfiles (managed) <<<"
+
+# wrapper_ref <kind> <absolute path>: how a wrapper refers to a repo file. Paths under
+# $HOME stay relative to it so the wrapper survives a different home directory.
+wrapper_ref(){
+  local kind="$1" path="$2"
+  case "$path" in
+    *\"*|*\$*|*\`*|*\\*) err "Unsupported character in path: $path"; return 1 ;;
+  esac
+  if [[ "$path" == "$HOME"/* ]]; then
+    if [[ "$kind" == zsh ]]; then
+      # shellcheck disable=SC2016  # $HOME must reach ~/.zshrc literally.
+      printf '$HOME/%s' "${path#"$HOME"/}"
     else
-        log_helpers "brew not found; skipping shellcheck"
+      # shellcheck disable=SC2088  # git expands the literal ~ in include paths.
+      printf '~/%s' "${path#"$HOME"/}"
     fi
+  else
+    printf '%s' "$path"
+  fi
 }
 
+# managed_block <kind> <absolute path of the shared file>
+managed_block(){
+  local kind="$1" ref
+  ref="$(wrapper_ref "$kind" "$2")" || return 1
+  printf '%s\n' "$WRAPPER_BEGIN"
+  case "$kind" in
+    zsh)
+      printf '# Shared config lives in the dotfiles repo; edit it there, not here.\n'
+      printf 'if [[ -r "%s" ]]; then source "%s"; else print -u2 "dotfiles: %s not found; run install.sh from your clone"; fi\n' "$ref" "$ref" "$ref"
+      ;;
+    git)
+      printf '[include]\n\tpath = %s\n' "$ref"
+      ;;
+  esac
+  printf '%s\n' "$WRAPPER_END"
+}
+
+# True when the file has exactly one BEGIN and one END marker, in that order.
+has_managed_block(){
+  local begin_line end_line
+  [[ "$(grep -cxF "$WRAPPER_BEGIN" "$1" || true)" == 1 && "$(grep -cxF "$WRAPPER_END" "$1" || true)" == 1 ]] || return 1
+  begin_line="$(grep -nxF "$WRAPPER_BEGIN" "$1" | cut -d: -f1)"
+  end_line="$(grep -nxF "$WRAPPER_END" "$1" | cut -d: -f1)"
+  (( begin_line < end_line ))
+}
+
+# replace_managed_block <file> <block>: swap the block, keep everything else. Prints
+# "unchanged" without touching the file when the block is already current; otherwise it
+# keeps a timestamped backup first and prints "refreshed".
+replace_managed_block(){
+  local file="$1" block="$2" tmp backup
+  tmp="$(mktemp "${file}.XXXXXX")"
+  BLOCK="$block" awk -v begin="$WRAPPER_BEGIN" -v end="$WRAPPER_END" '
+    $0 == begin { print ENVIRON["BLOCK"]; skipping = 1; next }
+    $0 == end   { skipping = 0; next }
+    !skipping   { print }
+  ' "$file" > "$tmp"
+  if cmp -s "$tmp" "$file"; then
+    rm -f "$tmp"
+    printf 'unchanged'
+    return 0
+  fi
+  backup="${file}.bak.$(date +%Y%m%d%H%M%S)"
+  cp -p "$file" "$backup"
+  cat "$tmp" > "$file"
+  rm -f "$tmp"
+  printf 'refreshed'
+}
+
+write_wrapper(){
+  local target="$1" kind="$2" block="$3"
+  {
+    printf '%s\n' "$block"
+    if [[ "$kind" == zsh ]]; then
+      printf '\n# Machine-local config. Tool installers may append below; this file is not tracked.\n'
+    fi
+  } > "$target"
+}
+
+# A tracked file counts as clean only when git can prove it. Unknown means not clean.
+repo_file_is_clean(){
+  local name="$1" changes
+  git -C "$SCRIPT_DIR" rev-parse --git-dir >/dev/null 2>&1 || return 1
+  changes="$(git --no-optional-locks -C "$SCRIPT_DIR" status --porcelain --untracked-files=no -- "$name")" || return 1
+  [[ -z "$changes" ]]
+}
+
+# wrap_local_file <name> <kind>: make ~/<name> a regular local file that loads $SCRIPT_DIR/<name>.
+#   missing or dangling symlink: create it
+#   managed block present: refresh the block, keep everything else
+#   legacy symlink into this clone: convert it, unless the clone has local edits to that file
+#   symlink anywhere else (for example another clone): leave it alone
+#   other regular file: zsh is backed up and replaced, git keeps its content below the block
+wrap_local_file(){
+  local name="$1" kind="$2" target="$HOME/$1" shared="$SCRIPT_DIR/$1" block current backup result
+  [[ -f "$shared" ]] || { warn "Skipping missing $shared"; return 0; }
+  block="$(managed_block "$kind" "$shared")" || return 1
+
+  if [[ -L "$target" && ! -e "$target" ]]; then
+    rm -f "$target"
+    write_wrapper "$target" "$kind" "$block"
+    log "Replaced the dangling symlink $target with a local file"
+    return 0
+  fi
+
+  if [[ -L "$target" ]]; then
+    current="$(readlink "$target")"
+    if [[ "$current" != "$shared" ]]; then
+      warn "$target links to $current, not this clone; leaving it"
+      return 0
+    fi
+    if ! repo_file_is_clean "$name"; then
+      warn "$target links into this clone, which has local edits to $name."
+      warn "  Move those edits to the local layer first, then: git -C '$SCRIPT_DIR' checkout -- $name && ./install.sh"
+      return 0
+    fi
+    rm -f "$target"
+    write_wrapper "$target" "$kind" "$block"
+    log "Converted $target from a symlink into a local file"
+    return 0
+  fi
+
+  if [[ -e "$target" && ! -f "$target" ]]; then
+    warn "$target is not a regular file; leaving it"
+    return 0
+  fi
+
+  if [[ -f "$target" ]]; then
+    if has_managed_block "$target"; then
+      result="$(replace_managed_block "$target" "$block")"
+      log "Managed block in $target is $result"
+      return 0
+    fi
+    if grep -qxF "$WRAPPER_BEGIN" "$target" || grep -qxF "$WRAPPER_END" "$target"; then
+      warn "$target has malformed managed-block markers; leaving it. Fix or remove them, then re-run install.sh"
+      return 0
+    fi
+    backup="${target}.bak.$(date +%Y%m%d%H%M%S)"
+    cp -p "$target" "$backup"
+    if [[ "$kind" == git ]]; then
+      { printf '%s\n' "$block"; cat "$backup"; } > "$target"
+      log "Added the managed block to $target (original kept at $backup)"
+    else
+      write_wrapper "$target" "$kind" "$block"
+      warn "Replaced $target (original kept at $backup); move anything you still need to ~/.zshrc.local"
+    fi
+    return 0
+  fi
+
+  write_wrapper "$target" "$kind" "$block"
+  log "Created $target"
+}
+
+# seed_local_file <template> <target>: create a private (mode 600) local file from a template, once.
+seed_local_file(){
+  local template="$1" target="$2"
+  [[ -f "$template" ]] || return 0
+  if [[ -e "$target" || -L "$target" ]]; then return 0; fi
+  install -m 600 "$template" "$target"
+  log "Created $target from $(basename "$template")"
+}
+
+# ------------- Credentials -------------
 # Host comes from GOPROXY_NETRC_HOST (set in ~/.zshrc.local); no-op when unset.
+# An existing valid entry is never replaced: the proxy needs a personal access token,
+# which a different $GITHUB_TOKEN (for example a gh OAuth token) would break.
 ensure_goproxy_netrc(){
-  local proxy_host="${GOPROXY_NETRC_HOST:-}"
+  local netrc_path="${HOME}/.netrc" proxy_host="${GOPROXY_NETRC_HOST:-}"
+  secure_file "$netrc_path" 600 || return 1
   if [[ -z "$proxy_host" ]]; then
-    log_helpers "GOPROXY_NETRC_HOST not set; skipping goproxy netrc entry"
+    log "GOPROXY_NETRC_HOST not set; skipping goproxy netrc entry"
     return 0
   fi
   if [[ -z "${GITHUB_TOKEN:-}" ]]; then
-    log_helpers "GITHUB_TOKEN not set; skipping goproxy netrc entry"
+    log "GITHUB_TOKEN not set; skipping goproxy netrc entry"
     return 0
   fi
-  local netrc_path="${HOME}/.netrc"
-  if [[ -f "$netrc_path" ]] && grep -q "$proxy_host" "$netrc_path"; then
-    log_helpers "goproxy netrc entry detected; skipping update"
+  if [[ -f "$netrc_path" ]] && grep -qF "$proxy_host" "$netrc_path"; then
+    log "goproxy netrc entry detected; skipping update"
     return 0
   fi
-  echo "machine $proxy_host login nobody password ${GITHUB_TOKEN}" >> "$netrc_path"
-  log_helpers "goproxy netrc entry configured"
+  (
+    umask 077
+    if [[ -s "$netrc_path" && -n "$(tail -c 1 "$netrc_path")" ]]; then printf '\n' >> "$netrc_path"; fi
+    printf 'machine %s login nobody password %s\n' "$proxy_host" "$GITHUB_TOKEN" >> "$netrc_path"
+  )
+  secure_file "$netrc_path" 600 || return 1
+  log "goproxy netrc entry configured"
 }
 
-codespaces_setup(){
-    log_helpers "*** Codespaces setup ***"
-    install_if_missing tmux bash -c 'sudo apt-get update -y && sudo apt-get install -y tmux'
-    install_if_missing bat sudo apt-get install -y bat
-    install_if_missing rg sudo apt-get install -y ripgrep
-    install_if_missing nvim sudo apt-get install -y neovim
-    install_if_missing fzf sudo apt-get install -y fzf
-    codespaces_install_shellcheck
-    log_helpers "*** Codespaces setup done ***"
+# ------------- Packages -------------
+macos_setup(){
+  log "*** macOS setup ***"
+  ensure_goproxy_netrc
+  require_homebrew || return 1
+  # --no-upgrade keeps an install from bumping tools that are already present. A package that
+  # fails to install must not stop the links and wrappers, so it only warns.
+  brew bundle --no-upgrade --file="$SCRIPT_DIR/Brewfile" \
+    || warn "brew bundle reported failures; re-run: brew bundle --no-upgrade --file='$SCRIPT_DIR/Brewfile'"
+  command -v copilot >/dev/null 2>&1 || brew install --cask copilot-cli \
+    || warn "Could not install the Copilot CLI cask; install it yourself"
+  log "*** macOS setup done ***"
 }
 
-local_setup(){
-    log_helpers "*** Local setup ***"
-    ensure_goproxy_netrc
-    install_if_missing tmux brew install tmux
-    install_if_missing bat brew install bat
-    install_if_missing rg brew install ripgrep
-    install_if_missing nvim brew install neovim
-    install_if_missing fzf brew install fzf
-    local_install_shellcheck
-    log_helpers "*** Local setup done ***"
+# Debian and Ubuntu name the bat binary batcat; expose it as bat.
+link_batcat(){
+  command -v bat >/dev/null 2>&1 && return 0
+  command -v batcat >/dev/null 2>&1 || return 0
+  mkdir -p "$HOME/.local/bin"
+  [[ -e "$HOME/.local/bin/bat" || -L "$HOME/.local/bin/bat" ]] || ln -s "$(command -v batcat)" "$HOME/.local/bin/bat"
+}
+
+apt_setup(){
+  log "*** Linux (apt) setup ***"
+  command -v apt-get >/dev/null 2>&1 || { err "apt-get not found; install tmux bat ripgrep neovim fzf jq shellcheck zsh unzip yourself"; return 1; }
+  local wanted=(tmux:tmux bat:bat rg:ripgrep nvim:neovim fzf:fzf jq:jq shellcheck:shellcheck zsh:zsh unzip:unzip)
+  local missing=() entry bin
+  for entry in "${wanted[@]}"; do
+    bin="${entry%%:*}"
+    command -v "$bin" >/dev/null 2>&1 && continue
+    [[ "$bin" == bat ]] && command -v batcat >/dev/null 2>&1 && continue
+    missing+=("${entry#*:}")
+  done
+  if (( ${#missing[@]} > 0 )); then
+    log "Installing $(IFS=' '; echo "${missing[*]}")"
+    sudo apt-get update -y
+    sudo apt-get install -y "${missing[@]}"
+  else
+    log "Base packages $ALREADY_INSTALLED_MSG"
+  fi
+  link_batcat
+  log "*** Linux setup done ***"
 }
 
 setup(){
-    if [[ -n "${CODESPACES:-}" ]]; then
-        codespaces_setup
-    else
-        local_setup
+  case "$(uname -s)" in
+    Darwin) macos_setup ;;
+    Linux)  apt_setup ;;
+    *)      warn "Unsupported OS $(uname -s); skipping package installation" ;;
+  esac
+}
+
+# ------------- Private overlay -------------
+# A private repo (default ~/.dotfiles-private) holds the non-secret local files that
+# must not be public: its home/ tree mirrors $HOME and its Brewfile lists extra packages.
+# Create it with snapshot-private.sh. Keys and tokens belong in a password manager.
+private_overlay_dir(){ printf '%s' "${DOTFILES_PRIVATE:-$HOME/.dotfiles-private}"; }
+
+# restore_private_overlay: copy files from the overlay's home/ tree into $HOME where the
+# target does not exist yet, owner-only (mode 600). Nothing is overwritten or symlinked.
+restore_private_overlay(){
+  local overlay rel dest count=0
+  overlay="$(private_overlay_dir)"
+  if [[ ! -d "$overlay/home" ]]; then
+    log "No private overlay at $overlay (optional, see README)"
+    return 0
+  fi
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    dest="$HOME/$rel"
+    if [[ -e "$dest" || -L "$dest" ]]; then
+      log "Keeping existing $dest"
+      continue
     fi
+    mkdir -p "$(dirname "$dest")"
+    cp -p "$overlay/home/$rel" "$dest"
+    chmod 600 "$dest"
+    count=$((count + 1))
+    log "Restored $dest"
+  done < <(cd "$overlay/home" && find . -type f -print0)
+  if [[ -d "$HOME/.ssh" ]]; then chmod 700 "$HOME/.ssh"; fi
+  log "Restored $count file(s) from $overlay"
+}
+
+# install_overlay_packages: the overlay's Brewfile can be long and may hold a stale entry, so a
+# failure only warns and never stops the installer.
+install_overlay_packages(){
+  local overlay
+  overlay="$(private_overlay_dir)"
+  [[ -f "$overlay/Brewfile" ]] || return 0
+  section "Installing packages from the private overlay"
+  require_homebrew || return 0
+  brew bundle --no-upgrade --file="$overlay/Brewfile" \
+    || warn "The overlay Brewfile reported failures; re-run: brew bundle --no-upgrade --file='$overlay/Brewfile'"
+}
+
+# ------------- Git hooks -------------
+# enable_git_hooks: point this clone at the tracked .githooks. It never overrides an
+# existing core.hooksPath or hides custom hooks, because core.hooksPath replaces .git/hooks.
+enable_git_hooks(){
+  [[ -d "$SCRIPT_DIR/.githooks" ]] || return 0
+  git -C "$SCRIPT_DIR" rev-parse --git-dir >/dev/null 2>&1 || return 0
+  local current hooks_dir hook
+  current="$(git -C "$SCRIPT_DIR" config --get core.hooksPath || true)"
+  if [[ "$current" == .githooks ]]; then
+    log "Git hooks already enabled"
+    return 0
+  fi
+  if [[ -n "$current" ]]; then
+    warn "core.hooksPath is already $current; not enabling .githooks"
+    return 0
+  fi
+  hooks_dir="$(git -C "$SCRIPT_DIR" rev-parse --path-format=absolute --git-path hooks 2>/dev/null || true)"
+  if [[ -n "$hooks_dir" ]]; then
+    for hook in "$hooks_dir"/*; do
+      if [[ -f "$hook" && "$hook" != *.sample ]]; then
+        warn "Custom git hook $(basename "$hook") exists; not enabling .githooks (it would be bypassed)"
+        return 0
+      fi
+    done
+  fi
+  git -C "$SCRIPT_DIR" config --local core.hooksPath .githooks
+  log "Enabled git hooks from .githooks"
 }
 
 install_neovim(){

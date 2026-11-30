@@ -1,0 +1,752 @@
+#!/usr/bin/env bash
+#
+# Fixture-based tests for the safety and install logic: scanner, hooks, safe_link, local
+# wrappers, credential permissions, private overlay, doctor and the installer end to end.
+# Everything runs in a temp directory with HOME pointed into it, brew/sudo/apt-get stubbed,
+# and fake secrets built at runtime, so real files are never touched. Run with: make test
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORK="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-tests.XXXXXX")" && pwd -P)"
+trap 'rm -rf "$WORK"' EXIT
+
+export HOME="$WORK/home"
+export XDG_CONFIG_HOME="$WORK/xdg"
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.test
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.test
+export STUB_LOG="$WORK/stub.log"
+unset CODESPACES DOTFILES_PRIVATE DOTFILES_FORCE GOPROXY_NETRC_HOST GITHUB_TOKEN SCAN_SECRETS_DENYLIST ZSH STUB_BREW_FAIL
+mkdir -p "$HOME" "$WORK/stubs"
+
+PASSED=0
+FAILED=0
+
+# ------------- Harness -------------
+# run <name> <function>: the function runs in a subshell with errexit; any failure fails the test.
+run(){
+  local name="$1" output
+  shift
+  if output="$( ( set -euo pipefail; "$@" ) 2>&1 )"; then
+    PASSED=$((PASSED + 1))
+    printf '  ok    %s\n' "$name"
+  else
+    FAILED=$((FAILED + 1))
+    printf '  FAIL  %s\n' "$name"
+    printf '%s\n' "$output" | sed 's/^/        /'
+  fi
+}
+
+assert_eq(){ [[ "$1" == "$2" ]] || { echo "expected '$2' but got '$1'"; return 1; }; }
+assert_contains(){ [[ "$1" == *"$2"* ]] || { echo "output should contain: $2"; return 1; }; }
+assert_lacks(){ if [[ "$1" == *"$2"* ]]; then echo "output must not contain: $2"; return 1; fi; }
+assert_file_has(){ grep -qF -- "$2" "$1" || { echo "$1 should contain: $2"; return 1; }; }
+assert_file_lacks(){ if grep -qF -- "$2" "$1"; then echo "$1 must not contain: $2"; return 1; fi; }
+# macOS bash 3.2 ignores a failing bare [[ ]] or (( )) under set -e, so file assertions
+# are functions that return 1 explicitly.
+assert_symlink(){ [ -L "$1" ] || { echo "$1 should be a symlink"; return 1; }; }
+assert_not_symlink(){ if [ -L "$1" ]; then echo "$1 should not be a symlink"; return 1; fi; }
+assert_regular_file(){ if [ -f "$1" ] && [ ! -L "$1" ]; then return 0; fi; echo "$1 should be a regular file, not a symlink"; return 1; }
+assert_exists(){ [ -e "$1" ] || { echo "$1 should exist"; return 1; }; }
+assert_dir(){ [ -d "$1" ] || { echo "$1 should be a directory"; return 1; }; }
+assert_missing(){ if [ -e "$1" ] || [ -L "$1" ]; then echo "$1 should not exist"; return 1; fi; }
+assert_empty(){ [ -z "$1" ] || { echo "expected nothing but got: $1"; return 1; }; }
+assert_status(){ # assert_status <expected> <command...>
+  local expected="$1" actual=0
+  shift
+  "$@" >/dev/null 2>&1 || actual=$?
+  assert_eq "$actual" "$expected"
+}
+
+# ------------- Fixtures -------------
+fresh_dir(){ rm -rf "$1"; mkdir -p "$1"; }
+
+# Secrets are assembled at runtime so this file never contains a literal match.
+fake_token(){ printf 'ghp_%s' "$(head -c 36 /dev/zero | tr '\0' a)"; }
+
+use_home(){ export HOME="$WORK/home-$1"; fresh_dir "$HOME"; cd "$HOME"; }
+
+use_helpers(){
+  SCRIPT_DIR="$1"
+  export SCRIPT_DIR
+  # shellcheck source=/dev/null
+  source "$ROOT/helpers.sh"
+}
+
+# new_repo <dir>: a git repo with a copy of the scanner and hooks, one commit.
+new_repo(){
+  fresh_dir "$1"
+  git init -q "$1"
+  cp "$ROOT/scan-secrets.sh" "$1/"
+  mkdir -p "$1/.githooks"
+  cp "$ROOT/.githooks/"* "$1/.githooks/"
+  git -C "$1" add -A
+  git -C "$1" commit -q -m init
+}
+
+# new_clone <dir>: a dotfiles clone with committed shared .zshrc and .gitconfig.
+new_clone(){
+  fresh_dir "$1"
+  git init -q "$1"
+  printf '# shared zshrc\nexport SHARED=1\n' > "$1/.zshrc"
+  printf '[user]\n\tname = shared\n\temail = shared@example.test\n' > "$1/.gitconfig"
+  git -C "$1" add -A
+  git -C "$1" commit -q -m init
+}
+
+# copy_repo <dir>: the working tree, including uncommitted files, as a fresh git repo.
+copy_repo(){
+  fresh_dir "$1"
+  (cd "$ROOT" && git ls-files -z --cached --others --exclude-standard | tar --null -T - -cf -) | (cd "$1" && tar -xf -)
+  git init -q "$1"
+  git -C "$1" add -A
+  git -C "$1" commit -q -m snapshot
+}
+
+make_stubs(){
+  local name
+  for name in sudo apt-get; do
+    # shellcheck disable=SC2016  # $* and $STUB_LOG belong to the generated stub.
+    printf '#!/bin/sh\necho "%s $*" >> "$STUB_LOG"\nexit 0\n' "$name" > "$WORK/stubs/$name"
+  done
+  cat > "$WORK/stubs/brew" <<'EOF'
+#!/bin/sh
+echo "brew $*" >> "$STUB_LOG"
+if [ -n "${STUB_BREW_FAIL:-}" ]; then
+  case "$*" in *"$STUB_BREW_FAIL"*) exit 1 ;; esac
+fi
+if [ "$1" = bundle ] && [ "$2" = dump ]; then
+  for arg in "$@"; do
+    case "$arg" in --file=*) echo '# stub Brewfile' > "${arg#--file=}" ;; esac
+  done
+fi
+exit 0
+EOF
+  printf '#!/bin/sh\nexit 0\n' > "$WORK/stubs/nvim"
+  chmod +x "$WORK/stubs/"*
+}
+
+# tree_state: every file and symlink under $HOME (minus .git), with content checksums.
+tree_state(){
+  find "$HOME" -path "$HOME/dotfiles/.git" -prune -o -type f -exec cksum {} + | sort
+  find "$HOME" -path "$HOME/dotfiles/.git" -prune -o -type l -exec sh -c 'for l; do echo "$l -> $(readlink "$l")"; done' sh {} + | sort
+}
+
+# ------------- Scanner -------------
+t_scan_clean_repo_passes_every_mode(){
+  new_repo "$WORK/s1"
+  cd "$WORK/s1"
+  ./scan-secrets.sh --tracked
+  ./scan-secrets.sh --staged
+  ./scan-secrets.sh --history
+}
+
+t_scan_blocks_a_staged_token_and_never_prints_it(){
+  new_repo "$WORK/s2"
+  cd "$WORK/s2"
+  local token out
+  token="$(fake_token)"
+  printf 'export X=%s\n' "$token" > env.sh
+  git add env.sh
+  if out="$(./scan-secrets.sh --staged 2>&1)"; then echo "staged token was not blocked"; return 1; fi
+  assert_contains "$out" "env.sh:1 [github-token]"
+  assert_lacks "$out" "$token"
+  assert_lacks "$out" "aaaaaaaaaa"
+}
+
+t_scan_allow_marker_suppresses_a_deliberate_match(){
+  new_repo "$WORK/s3"
+  cd "$WORK/s3"
+  printf 'export X=%s # scan-secrets:allow\n' "$(fake_token)" > env.sh
+  git add env.sh
+  ./scan-secrets.sh --staged
+}
+
+t_scan_netrc_flags_literal_passwords_not_variables(){
+  new_repo "$WORK/s4"
+  cd "$WORK/s4"
+  printf 'machine %s login %s password %s\n' example.test nobody literalsecret1 > literal.txt
+  # shellcheck disable=SC2016  # The variable reference is the literal text under test.
+  printf '%s\n' 'machine example.test login nobody password ${TOKEN}' > variable.txt
+  git add variable.txt
+  ./scan-secrets.sh --staged
+  git add literal.txt
+  local out
+  if out="$(./scan-secrets.sh --staged 2>&1)"; then echo "literal netrc password was not flagged"; return 1; fi
+  assert_contains "$out" "literal.txt:1 [netrc-password]"
+  assert_lacks "$out" "literalsecret1"
+}
+
+t_scan_flags_forbidden_filenames_but_not_templates(){
+  new_repo "$WORK/s5"
+  cd "$WORK/s5"
+  : > .env.example
+  git add .env.example
+  ./scan-secrets.sh --staged
+  : > .netrc
+  git add -f .netrc
+  local out
+  if out="$(./scan-secrets.sh --staged 2>&1)"; then echo ".netrc was not flagged"; return 1; fi
+  assert_contains "$out" ".netrc [forbidden-filename]"
+}
+
+t_scan_hygiene_applies_to_tracked_files_not_history(){
+  new_repo "$WORK/s6"
+  cd "$WORK/s6"
+  printf 'export PATH=/Users/%s/bin\n' someone > path.sh
+  git add path.sh
+  local out
+  if out="$(./scan-secrets.sh --tracked 2>&1)"; then echo "hard-coded home path was not flagged"; return 1; fi
+  assert_contains "$out" "path.sh:1 [hardcoded-home-path]"
+  git commit -q -m add
+  git rm -q path.sh
+  git commit -q -m remove
+  ./scan-secrets.sh --tracked
+  ./scan-secrets.sh --history
+}
+
+t_scan_history_finds_a_secret_that_was_later_removed(){
+  new_repo "$WORK/s7"
+  cd "$WORK/s7"
+  printf 'T=%s\n' "$(fake_token)" > old.env.sh
+  git add old.env.sh
+  git commit -q -m add
+  git rm -q old.env.sh
+  git commit -q -m remove
+  ./scan-secrets.sh --tracked
+  local out
+  if out="$(./scan-secrets.sh --history 2>&1)"; then echo "history scan missed a removed secret"; return 1; fi
+  assert_contains "$out" "old.env.sh:1 [github-token]"
+}
+
+t_scan_denylist_flags_private_patterns_and_fails_closed(){
+  new_repo "$WORK/s8"
+  cd "$WORK/s8"
+  printf '# private hosts\ninternal\\.example\\.test\n' > "$WORK/deny"
+  printf 'host=internal.example.test\n' > host.txt
+  git add host.txt
+  local out
+  if out="$(SCAN_SECRETS_DENYLIST="$WORK/deny" ./scan-secrets.sh --tracked 2>&1)"; then echo "denylist pattern was not flagged"; return 1; fi
+  assert_contains "$out" "host.txt:1 [denylist]"
+  printf '(unclosed\n' > "$WORK/deny-broken"
+  local rc=0
+  SCAN_SECRETS_DENYLIST="$WORK/deny-broken" ./scan-secrets.sh --tracked >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" 2
+}
+
+t_scan_path_mode_uses_credential_rules_only(){
+  fresh_dir "$WORK/s9"
+  cd "$WORK/s9"
+  printf 'T=%s\n' "$(fake_token)" > secret.txt
+  printf 'export PATH=/Users/%s/bin\n' someone > private.txt
+  assert_status 1 "$ROOT/scan-secrets.sh" --path secret.txt
+  assert_status 0 "$ROOT/scan-secrets.sh" --path private.txt
+}
+
+t_scan_covers_jwt_bearer_and_azure_ids(){
+  new_repo "$WORK/s12"
+  cd "$WORK/s12"
+  local segment out
+  segment="$(head -c 16 /dev/zero | tr '\0' a)"
+  printf 'jwt=eyJ%s.eyJ%s.%s\n' "$segment" "$segment" "$segment" > jwt.txt
+  printf 'Authorization: Bearer %s\n' "$(head -c 30 /dev/zero | tr '\0' b)" > bearer.txt
+  printf 'tenant_id = "%s"\n' 00000000-0000-0000-0000-000000000000 > azure.txt
+  # shellcheck disable=SC2016  # The variable reference is the literal text under test.
+  printf '%s\n' 'Authorization: Bearer ${TOKEN}' 'tenant_id = "${TENANT}"' > placeholders.txt
+  git add placeholders.txt
+  ./scan-secrets.sh --staged
+  git add jwt.txt bearer.txt azure.txt
+  if out="$(./scan-secrets.sh --staged 2>&1)"; then echo "credential classes were not flagged"; return 1; fi
+  assert_contains "$out" "jwt.txt:1 [jwt]"
+  assert_contains "$out" "bearer.txt:1 [bearer-token]"
+  assert_contains "$out" "azure.txt:1 [azure-id-assignment]"
+}
+
+t_scan_covers_common_credential_shapes_but_not_lookalikes(){
+  new_repo "$WORK/s13"
+  cd "$WORK/s13"
+  local value out
+  value="a1b2c3d4e5f6g7h8i9j0"
+  printf '%s\n' 'token: <your-token>' 'api_key = get_api_key_from_env' 'password: changeme' > lookalikes.txt
+  git add lookalikes.txt
+  ./scan-secrets.sh --staged
+  printf -- '-----BEGIN PGP %s KEY BLOCK-----\n' PRIVATE > pgp.txt
+  printf 'export SERVICE_TOKEN=%s\n' "$value" > unquoted.sh
+  printf 'token: %s\n' "$value" > config.yml
+  printf '{"api_key": "%s"}\n' "$value" > config.json
+  printf 'xapp-1-%s\n' "$(head -c 20 /dev/zero | tr '\0' a)" > slack.txt
+  printf '//registry.example.test/:_password=%s\n' "$(printf '%s' abcdefghij | base64)" > npmrc.txt
+  printf 'authority=https://login.windows.net/%s\n' 00000000-0000-0000-0000-000000000000 > authority.txt
+  git add -A
+  if out="$(./scan-secrets.sh --staged 2>&1)"; then echo "credential shapes were not flagged"; return 1; fi
+  assert_contains "$out" "pgp.txt:1 [private-key]"
+  assert_contains "$out" "unquoted.sh:1 [credential-unquoted]"
+  assert_contains "$out" "config.yml:1 [credential-unquoted]"
+  assert_contains "$out" "config.json:1 [credential-assignment]"
+  assert_contains "$out" "slack.txt:1 [slack-token]"
+  assert_contains "$out" "npmrc.txt:1 [npm-auth-token]"
+  assert_contains "$out" "authority.txt:1 [entra-tenant-id]"
+  assert_lacks "$out" "$value"
+  assert_lacks "$out" "lookalikes.txt"
+}
+
+t_scan_fails_closed_when_git_cannot_answer(){
+  new_repo "$WORK/s14"
+  cd "$WORK/s14"
+  assert_status 2 ./scan-secrets.sh --history nonexistent-revision
+  if [ "$(id -u)" != 0 ]; then
+    : > "$WORK/denylist-locked"
+    chmod 000 "$WORK/denylist-locked"
+    local rc=0
+    SCAN_SECRETS_DENYLIST="$WORK/denylist-locked" ./scan-secrets.sh --tracked >/dev/null 2>&1 || rc=$?
+    chmod 600 "$WORK/denylist-locked"
+    assert_eq "$rc" 2
+  fi
+}
+
+t_scan_staged_reads_the_index_not_the_working_tree(){
+  new_repo "$WORK/s10"
+  cd "$WORK/s10"
+  printf 'T=%s\n' "$(fake_token)" > f.txt
+  git add f.txt
+  printf 'clean now\n' > f.txt
+  assert_status 1 ./scan-secrets.sh --staged
+  git add f.txt
+  assert_status 0 ./scan-secrets.sh --staged
+}
+
+t_scan_history_flags_forbidden_filenames_even_after_removal(){
+  new_repo "$WORK/s11"
+  cd "$WORK/s11"
+  : > .netrc
+  git add -f .netrc
+  git commit -q -m add
+  git rm -q .netrc
+  git commit -q -m remove
+  local out
+  if out="$(./scan-secrets.sh --history 2>&1)"; then echo "history scan missed a removed .netrc"; return 1; fi
+  assert_contains "$out" ".netrc [forbidden-filename]"
+}
+
+# ------------- Hooks -------------
+t_pre_commit_hook_blocks_secrets_and_allows_clean_commits(){
+  new_repo "$WORK/h1"
+  cd "$WORK/h1"
+  git config core.hooksPath .githooks
+  printf 'fine\n' > fine.txt
+  git add fine.txt
+  git commit -q -m fine
+  printf 'T=%s\n' "$(fake_token)" > bad.txt
+  git add bad.txt
+  if git commit -q -m bad >/dev/null 2>&1; then echo "commit containing a token was not blocked"; return 1; fi
+}
+
+t_pre_push_hook_blocks_a_secret_added_then_removed(){
+  git init -q --bare "$WORK/remote.git"
+  new_repo "$WORK/h2"
+  cd "$WORK/h2"
+  git config core.hooksPath .githooks
+  git remote add origin "$WORK/remote.git"
+  git push -q origin HEAD:refs/heads/main
+  printf 'T=%s\n' "$(fake_token)" > t.txt
+  git add t.txt
+  git -c core.hooksPath=/dev/null commit -q -m add
+  git rm -q t.txt
+  git -c core.hooksPath=/dev/null commit -q -m remove
+  if git push -q origin HEAD:refs/heads/main >/dev/null 2>&1; then echo "push containing a secret in history was not blocked"; return 1; fi
+}
+
+# ------------- safe_link and permissions -------------
+t_safe_link_never_destroys_anything(){
+  fresh_dir "$WORK/sl"
+  cd "$WORK/sl"
+  use_helpers "$ROOT"
+  : > src
+  : > other
+  safe_link "$WORK/sl/src" "$WORK/sl/t-missing"
+  assert_eq "$(readlink t-missing)" "$WORK/sl/src"
+  safe_link "$WORK/sl/src" "$WORK/sl/t-missing"
+  assert_eq "$(readlink t-missing)" "$WORK/sl/src"
+
+  ln -s "$WORK/sl/other" t-foreign
+  safe_link "$WORK/sl/src" "$WORK/sl/t-foreign"
+  assert_eq "$(readlink t-foreign)" "$WORK/sl/other"
+  DOTFILES_FORCE=1 safe_link "$WORK/sl/src" "$WORK/sl/t-foreign"
+  assert_eq "$(readlink t-foreign)" "$WORK/sl/src"
+
+  printf 'keep me\n' > t-file
+  safe_link "$WORK/sl/src" "$WORK/sl/t-file"
+  assert_symlink t-file
+  local backup
+  for backup in t-file.bak.*; do assert_file_has "$backup" "keep me"; done
+
+  ln -s "$WORK/sl/gone" t-dangling
+  safe_link "$WORK/sl/src" "$WORK/sl/t-dangling"
+  assert_eq "$(readlink t-dangling)" "$WORK/sl/src"
+}
+
+t_secure_file_tightens_files_and_skips_symlinks(){
+  fresh_dir "$WORK/sf"
+  cd "$WORK/sf"
+  use_helpers "$ROOT"
+  : > plain
+  chmod 644 plain
+  secure_file "$WORK/sf/plain" 600
+  assert_eq "$(file_mode plain)" 600
+  : > target
+  chmod 644 target
+  ln -s target link
+  secure_file "$WORK/sf/link" 600
+  assert_eq "$(file_mode target)" 644
+  secure_file "$WORK/sf/absent" 600
+}
+
+t_netrc_is_secured_before_any_early_return_and_never_leaks_the_token(){
+  use_home netrc
+  use_helpers "$ROOT"
+  printf 'machine %s login %s password %s\n' old.example.test nobody oldvalue > "$HOME/.netrc"
+  chmod 644 "$HOME/.netrc"
+  ensure_goproxy_netrc >/dev/null
+  assert_eq "$(file_mode "$HOME/.netrc")" 600
+
+  rm "$HOME/.netrc"
+  local token out
+  token="$(fake_token)"
+  out="$(GOPROXY_NETRC_HOST=proxy.example.test GITHUB_TOKEN="$token" ensure_goproxy_netrc)"
+  assert_lacks "$out" "$token"
+  assert_eq "$(file_mode "$HOME/.netrc")" 600
+  GOPROXY_NETRC_HOST=proxy.example.test GITHUB_TOKEN="$token" ensure_goproxy_netrc >/dev/null
+  assert_eq "$(grep -c proxy.example.test "$HOME/.netrc")" 1
+
+  printf 'machine %s login %s password %s' keep.example.test nobody keepvalue > "$HOME/.netrc"
+  GOPROXY_NETRC_HOST=second.example.test GITHUB_TOKEN="$token" ensure_goproxy_netrc >/dev/null
+  assert_eq "$(grep -c '^machine' "$HOME/.netrc")" 2
+
+  rm "$HOME/.netrc"
+  # shellcheck disable=SC2317,SC2329  # Overrides the real function that ensure_goproxy_netrc calls.
+  secure_file(){ :; }
+  GOPROXY_NETRC_HOST=proxy.example.test GITHUB_TOKEN="$token" ensure_goproxy_netrc >/dev/null
+  assert_eq "$(file_mode "$HOME/.netrc")" 600
+}
+
+# ------------- Local wrappers -------------
+t_zsh_wrapper_survives_tool_appends_and_a_moved_clone(){
+  use_home zsh
+  new_clone "$HOME/dotfiles"
+  use_helpers "$HOME/dotfiles"
+  wrap_local_file .zshrc zsh >/dev/null
+  assert_regular_file "$HOME/.zshrc"
+  # shellcheck disable=SC2016  # The wrapper stores a literal $HOME.
+  assert_file_has "$HOME/.zshrc" 'source "$HOME/dotfiles/.zshrc"'
+
+  printf 'export TOOL=1\n' >> "$HOME/.zshrc"
+  local before
+  before="$(cksum < "$HOME/.zshrc")"
+  wrap_local_file .zshrc zsh >/dev/null
+  assert_eq "$(cksum < "$HOME/.zshrc")" "$before"
+
+  mv "$HOME/dotfiles" "$HOME/moved"
+  use_helpers "$HOME/moved"
+  wrap_local_file .zshrc zsh >/dev/null
+  # shellcheck disable=SC2016  # The wrapper stores a literal $HOME.
+  assert_file_has "$HOME/.zshrc" 'source "$HOME/moved/.zshrc"'
+  assert_file_has "$HOME/.zshrc" "export TOOL=1"
+  assert_file_lacks "$HOME/.zshrc" "dotfiles/.zshrc"
+}
+
+t_zsh_wrapper_converts_a_clean_legacy_symlink_but_keeps_a_dirty_one(){
+  use_home legacy
+  new_clone "$HOME/dotfiles"
+  use_helpers "$HOME/dotfiles"
+  ln -s "$HOME/dotfiles/.zshrc" "$HOME/.zshrc"
+  printf 'export UV_DEFAULT_INDEX=local\n' >> "$HOME/.zshrc"
+  wrap_local_file .zshrc zsh >/dev/null
+  assert_symlink "$HOME/.zshrc"
+  assert_file_has "$HOME/dotfiles/.zshrc" "UV_DEFAULT_INDEX"
+  git -C "$HOME/dotfiles" checkout -- .zshrc
+  wrap_local_file .zshrc zsh >/dev/null
+  assert_regular_file "$HOME/.zshrc"
+}
+
+t_zsh_wrapper_leaves_foreign_symlinks_and_backs_up_plain_files(){
+  use_home foreign
+  new_clone "$HOME/dotfiles"
+  use_helpers "$HOME/dotfiles"
+  mkdir -p "$HOME/elsewhere"
+  : > "$HOME/elsewhere/.zshrc"
+  ln -s "$HOME/elsewhere/.zshrc" "$HOME/.zshrc"
+  wrap_local_file .zshrc zsh >/dev/null
+  assert_eq "$(readlink "$HOME/.zshrc")" "$HOME/elsewhere/.zshrc"
+  rm "$HOME/.zshrc"
+  printf 'echo old config\n' > "$HOME/.zshrc"
+  wrap_local_file .zshrc zsh >/dev/null
+  local backup
+  for backup in "$HOME"/.zshrc.bak.*; do assert_file_has "$backup" "echo old config"; done
+  assert_file_lacks "$HOME/.zshrc" "echo old config"
+}
+
+t_git_wrapper_layers_local_over_shared_and_tools_write_locally(){
+  use_home git
+  new_clone "$HOME/dotfiles"
+  use_helpers "$HOME/dotfiles"
+  printf '[user]\n\temail = local@example.test\n' > "$HOME/.gitconfig"
+  wrap_local_file .gitconfig git >/dev/null
+  assert_eq "$(git config --get user.name)" shared
+  assert_eq "$(git config --get user.email)" local@example.test
+  local shared_before
+  shared_before="$(cksum < "$HOME/dotfiles/.gitconfig")"
+  git config --global tool.setting yes
+  assert_file_has "$HOME/.gitconfig" "setting = yes"
+  assert_eq "$(cksum < "$HOME/dotfiles/.gitconfig")" "$shared_before"
+}
+
+# ------------- Private overlay and snapshot -------------
+t_private_overlay_restores_without_overwriting(){
+  use_home overlay
+  use_helpers "$ROOT"
+  local overlay="$WORK/overlay"
+  fresh_dir "$overlay/home/.ssh"
+  printf 'Host example\n' > "$overlay/home/.ssh/config"
+  printf 'registry=https://registry.example.test\n' > "$overlay/home/.npmrc"
+  chmod 644 "$overlay/home/.ssh/config" "$overlay/home/.npmrc"
+  printf 'mine\n' > "$HOME/.npmrc"
+  DOTFILES_PRIVATE="$overlay" restore_private_overlay >/dev/null
+  assert_file_has "$HOME/.ssh/config" "Host example"
+  assert_file_has "$HOME/.npmrc" "mine"
+  assert_eq "$(file_mode "$HOME/.ssh")" 700
+  assert_eq "$(file_mode "$HOME/.ssh/config")" 600
+}
+
+t_wrap_replaces_dangling_links_and_protects_malformed_files(){
+  use_home wrap-edge
+  new_clone "$HOME/dotfiles"
+  use_helpers "$HOME/dotfiles"
+  ln -s "$HOME/gone/.zshrc" "$HOME/.zshrc"
+  wrap_local_file .zshrc zsh >/dev/null
+  assert_regular_file "$HOME/.zshrc"
+
+  wrap_local_file .zshrc zsh >/dev/null
+  assert_empty "$(find "$HOME" -maxdepth 1 -name '.zshrc.bak.*')"
+
+  rm "$HOME/.zshrc"
+  printf '%s\nkeep this\n%s\n' "$WRAPPER_END" "$WRAPPER_BEGIN" > "$HOME/.zshrc"
+  local before
+  before="$(cksum < "$HOME/.zshrc")"
+  wrap_local_file .zshrc zsh >/dev/null
+  assert_eq "$(cksum < "$HOME/.zshrc")" "$before"
+  assert_empty "$(find "$HOME" -maxdepth 1 -name '.zshrc.bak.*')"
+}
+
+t_enable_git_hooks_respects_a_global_hooks_path(){
+  use_home hooks
+  new_repo "$WORK/hk"
+  use_helpers "$WORK/hk"
+  git config --global core.hooksPath "$WORK/global-hooks"
+  enable_git_hooks >/dev/null
+  assert_empty "$(git -C "$WORK/hk" config --local --get core.hooksPath || true)"
+  git config --global --unset core.hooksPath
+  enable_git_hooks >/dev/null
+  assert_eq "$(git -C "$WORK/hk" config --local --get core.hooksPath)" .githooks
+}
+
+t_snapshot_copies_clean_files_and_skips_credentials(){
+  use_home snapshot
+  printf 'export A=1\n' > "$HOME/.zshrc.local"
+  printf '//registry.example.test/:_auth%s=%s\n' Token abcdef123456 > "$HOME/.npmrc"
+  ln -s "$WORK/nowhere" "$HOME/.zshenv"
+  local out
+  out="$(PATH="$WORK/stubs:$PATH" DOTFILES_PRIVATE="$WORK/priv" "$ROOT/snapshot-private.sh" 2>&1)"
+  assert_exists "$WORK/priv/home/.zshrc.local"
+  assert_missing "$WORK/priv/home/.npmrc"
+  assert_missing "$WORK/priv/home/.zshenv"
+  assert_dir "$WORK/priv/.git"
+  assert_lacks "$out" "abcdef123456"
+}
+
+t_snapshot_refuses_an_overlay_inside_the_public_repo(){
+  use_home snapshot-inside
+  assert_status 1 env DOTFILES_PRIVATE="$ROOT/private-overlay-test" "$ROOT/snapshot-private.sh"
+  assert_missing "$ROOT/private-overlay-test"
+}
+
+# ------------- Doctor -------------
+t_doctor_reports_loose_permissions_bad_identity_files_and_tool_written_links(){
+  use_home doctor
+  use_helpers "$ROOT"
+  printf 'machine %s login %s password %s\n' example.test nobody value > "$HOME/.netrc"
+  chmod 644 "$HOME/.netrc"
+  mkdir -p "$HOME/.ssh"
+  printf 'Host *\n  IdentityFile ~/.ssh/config/id_rsa\n' > "$HOME/.ssh/config"
+  new_clone "$HOME/live-clone"
+  ln -s "$HOME/live-clone/.zshrc" "$HOME/.zshrc"
+  printf 'export TOOL=1\n' >> "$HOME/live-clone/.zshrc"
+  local out
+  out="$("$ROOT/doctor.sh" 2>&1 || true)"
+  assert_contains "$out" ".netrc is mode 644"
+  assert_contains "$out" "does not exist"
+  assert_contains "$out" "uncommitted edits"
+  assert_contains "$out" "no credentials or machine-specific paths in tracked files"
+  "$ROOT/doctor.sh" --fix >/dev/null 2>&1 || true
+  assert_eq "$(file_mode "$HOME/.netrc")" 600
+}
+
+# ------------- Installer -------------
+prepare_install_home(){ # prepare_install_home <name>: a HOME with Oh My Zsh and Spaceship already present
+  use_home "$1"
+  use_helpers "$ROOT"
+  mkdir -p "$HOME/.oh-my-zsh/custom/themes/spaceship-prompt"
+  : > "$HOME/.oh-my-zsh/oh-my-zsh.sh"
+  export PATH="$WORK/stubs:$PATH" CODESPACES=true
+}
+
+t_install_end_to_end_and_second_run_changes_nothing(){
+  prepare_install_home e2e
+  local clone="$HOME/dotfiles"
+  copy_repo "$clone"
+  "$clone/install.sh" > "$WORK/install-1.log" 2>&1
+  assert_eq "$(readlink "$HOME/.tmux.conf")" "$clone/.tmux.conf"
+  assert_eq "$(readlink "$HOME/.gitignore")" "$clone/.gitignore_global"
+  assert_regular_file "$HOME/.zshrc"
+  assert_regular_file "$HOME/.gitconfig"
+  assert_eq "$(file_mode "$HOME/.zshrc.local")" 600
+  assert_eq "$(git -C "$clone" config --local --get core.hooksPath)" .githooks
+  assert_eq "$(git config --get user.email)" "$(git config --file "$clone/.gitconfig" --get user.email)"
+  if [[ "$(uname -s)" == Darwin ]]; then
+    assert_file_has "$STUB_LOG" "brew bundle --no-upgrade --file=$clone/Brewfile"
+  fi
+  local first second
+  first="$(tree_state)"
+  "$clone/install.sh" > "$WORK/install-2.log" 2>&1
+  second="$(tree_state)"
+  assert_eq "$second" "$first"
+}
+
+t_install_migrates_clean_legacy_symlinks(){
+  prepare_install_home migrate
+  local clone="$HOME/dotfiles"
+  copy_repo "$clone"
+  ln -s "$clone/.zshrc" "$HOME/.zshrc"
+  ln -s "$clone/.gitconfig" "$HOME/.gitconfig"
+  ln -s "$clone/.gitignore" "$HOME/.gitignore"
+  "$clone/install.sh" > "$WORK/migrate.log" 2>&1
+  assert_not_symlink "$HOME/.zshrc"
+  assert_not_symlink "$HOME/.gitconfig"
+  assert_eq "$(readlink "$HOME/.gitignore")" "$clone/.gitignore_global"
+}
+
+t_install_leaves_a_dirty_legacy_symlink_alone(){
+  prepare_install_home dirty
+  local clone="$HOME/dotfiles"
+  copy_repo "$clone"
+  ln -s "$clone/.zshrc" "$HOME/.zshrc"
+  printf 'export TOOL=1\n' >> "$HOME/.zshrc"
+  "$clone/install.sh" > "$WORK/dirty.log" 2>&1
+  assert_symlink "$HOME/.zshrc"
+  assert_file_has "$clone/.zshrc" "export TOOL=1"
+  assert_file_has "$WORK/dirty.log" "local edits"
+}
+
+t_install_never_repoints_links_owned_by_another_clone(){
+  prepare_install_home foreign-clone
+  copy_repo "$HOME/live"
+  copy_repo "$HOME/worktree"
+  ln -s "$HOME/live/.tmux.conf" "$HOME/.tmux.conf"
+  ln -s "$HOME/live/.zshrc" "$HOME/.zshrc"
+  "$HOME/worktree/install.sh" > "$WORK/foreign.log" 2>&1
+  assert_eq "$(readlink "$HOME/.tmux.conf")" "$HOME/live/.tmux.conf"
+  assert_eq "$(readlink "$HOME/.zshrc")" "$HOME/live/.zshrc"
+}
+
+t_install_survives_failing_package_installs(){
+  prepare_install_home brew-fails
+  local clone="$HOME/dotfiles" overlay="$WORK/overlay-fails"
+  copy_repo "$clone"
+  fresh_dir "$overlay/home"
+  printf 'export FROM_OVERLAY=1\n' > "$overlay/home/.zshenv"
+  printf 'brew "stale-entry"\n' > "$overlay/Brewfile"
+  DOTFILES_PRIVATE="$overlay" STUB_BREW_FAIL=Brewfile "$clone/install.sh" > "$WORK/brew-fails.log" 2>&1
+  assert_symlink "$HOME/.tmux.conf"
+  assert_regular_file "$HOME/.zshrc"
+  assert_exists "$HOME/.zshenv"
+  assert_file_has "$WORK/brew-fails.log" "overlay Brewfile reported failures"
+}
+
+
+t_oh_my_zsh_partial_directory_is_repaired_keeping_custom_content(){
+  use_home omz
+  local origin="$WORK/omz-origin"
+  fresh_dir "$origin"
+  git init -q "$origin"
+  printf '#!/bin/sh\n' > "$origin/oh-my-zsh.sh"
+  mkdir -p "$origin/custom"
+  : > "$origin/custom/example.zsh"
+  git -C "$origin" add -A
+  git -C "$origin" commit -q -m omz
+  mkdir -p "$HOME/.oh-my-zsh/custom/themes/spaceship-prompt"
+  printf 'mine\n' > "$HOME/.oh-my-zsh/custom/themes/spaceship-prompt/marker"
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$origin.insteadOf" GIT_CONFIG_VALUE_0=https://github.com/ohmyzsh/ohmyzsh.git
+  # shellcheck source=/dev/null
+  source "$ROOT/install.sh"
+  install_oh_my_zsh >/dev/null 2>&1
+  assert_exists "$HOME/.oh-my-zsh/oh-my-zsh.sh"
+  assert_file_has "$HOME/.oh-my-zsh/custom/themes/spaceship-prompt/marker" "mine"
+  assert_empty "$(find "$HOME" -maxdepth 1 -name '.oh-my-zsh.partial.*')"
+}
+
+main(){
+  make_stubs
+  if (( $# > 0 )); then
+    local name
+    for name in "$@"; do run "$name" "$name"; done
+    printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
+    (( FAILED == 0 ))
+    return
+  fi
+  printf 'Scanner\n'
+  run "clean repo passes every mode" t_scan_clean_repo_passes_every_mode
+  run "staged token is blocked and never printed" t_scan_blocks_a_staged_token_and_never_prints_it
+  run "allow marker suppresses a deliberate match" t_scan_allow_marker_suppresses_a_deliberate_match
+  run "netrc literal flagged, variable allowed" t_scan_netrc_flags_literal_passwords_not_variables
+  run "forbidden filenames flagged, templates allowed" t_scan_flags_forbidden_filenames_but_not_templates
+  run "home-path hygiene: tracked yes, history no" t_scan_hygiene_applies_to_tracked_files_not_history
+  run "history finds a removed secret" t_scan_history_finds_a_secret_that_was_later_removed
+  run "denylist flags private patterns, bad pattern fails closed" t_scan_denylist_flags_private_patterns_and_fails_closed
+  run "--path uses credential rules only" t_scan_path_mode_uses_credential_rules_only
+  run "JWT, bearer token and Azure ids flagged, placeholders allowed" t_scan_covers_jwt_bearer_and_azure_ids
+  run "common credential shapes flagged, lookalikes allowed" t_scan_covers_common_credential_shapes_but_not_lookalikes
+  run "scanner fails closed when git or the denylist cannot be read" t_scan_fails_closed_when_git_cannot_answer
+  run "staged scan reads the index, not the working tree" t_scan_staged_reads_the_index_not_the_working_tree
+  run "history flags a removed credential file name" t_scan_history_flags_forbidden_filenames_even_after_removal
+  printf '\nHooks\n'
+  run "pre-commit blocks secrets, allows clean commits" t_pre_commit_hook_blocks_secrets_and_allows_clean_commits
+  run "pre-push blocks a secret added then removed" t_pre_push_hook_blocks_a_secret_added_then_removed
+  printf '\nLinking and permissions\n'
+  run "safe_link never destroys anything" t_safe_link_never_destroys_anything
+  run "secure_file tightens files, skips symlinks" t_secure_file_tightens_files_and_skips_symlinks
+  run "netrc secured before early returns, token not leaked" t_netrc_is_secured_before_any_early_return_and_never_leaks_the_token
+  printf '\nLocal wrappers\n'
+  run "zsh wrapper keeps tool appends, follows a moved clone" t_zsh_wrapper_survives_tool_appends_and_a_moved_clone
+  run "legacy symlink: clean converted, dirty kept" t_zsh_wrapper_converts_a_clean_legacy_symlink_but_keeps_a_dirty_one
+  run "foreign symlink kept, plain file backed up" t_zsh_wrapper_leaves_foreign_symlinks_and_backs_up_plain_files
+  run "git wrapper: local over shared, tool writes stay local" t_git_wrapper_layers_local_over_shared_and_tools_write_locally
+  run "dangling links replaced, malformed markers protected" t_wrap_replaces_dangling_links_and_protects_malformed_files
+  run "git hooks respect a global hooksPath" t_enable_git_hooks_respects_a_global_hooks_path
+  printf '\nPrivate overlay\n'
+  run "overlay restores without overwriting, owner-only" t_private_overlay_restores_without_overwriting
+  run "snapshot copies clean files, skips credentials" t_snapshot_copies_clean_files_and_skips_credentials
+  run "snapshot refuses an overlay inside the repo" t_snapshot_refuses_an_overlay_inside_the_public_repo
+  printf '\nDoctor\n'
+  run "doctor reports permissions, identity files, tool-written links" t_doctor_reports_loose_permissions_bad_identity_files_and_tool_written_links
+  printf '\nInstaller\n'
+  run "end to end, second run changes nothing" t_install_end_to_end_and_second_run_changes_nothing
+  run "clean legacy symlinks are migrated" t_install_migrates_clean_legacy_symlinks
+  run "dirty legacy symlink is left alone" t_install_leaves_a_dirty_legacy_symlink_alone
+  run "links owned by another clone are not repointed" t_install_never_repoints_links_owned_by_another_clone
+  run "failing package installs never block the install" t_install_survives_failing_package_installs
+  run "partial Oh My Zsh directory is repaired" t_oh_my_zsh_partial_directory_is_repaired_keeping_custom_content
+  printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
+  (( FAILED == 0 ))
+}
+
+main "$@"

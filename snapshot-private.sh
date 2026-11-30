@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+#
+# snapshot-private.sh - copy this Mac's non-secret local files into a private overlay.
+#
+# The overlay (default ~/.dotfiles-private, override with DOTFILES_PRIVATE) is a PRIVATE git
+# repo you create. On a new Mac, install.sh restores its home/ tree into $HOME without
+# overwriting anything, and runs its Brewfile. Nothing is committed or pushed for you.
+#
+# Usage:
+#   ./snapshot-private.sh [--dry-run] [--with-skills]
+#
+#   --dry-run      show what would be copied
+#   --with-skills  also copy ~/.copilot/skills directories this repo does not track
+#
+# Only files that pass the credential rules of scan-secrets.sh are copied, and symlinks are
+# skipped. Keys, tokens and password stores never belong here: keep them in a password
+# manager (for example 1Password), including the SSH keys behind ~/.ssh/config.
+
+set -euo pipefail
+IFS=$'\n\t'
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export SCRIPT_DIR
+# shellcheck source=helpers.sh
+source "$SCRIPT_DIR/helpers.sh"
+
+DRY_RUN=0
+WITH_SKILLS=0
+COPIED=0
+SKIPPED=0
+
+# Paths relative to $HOME. Add your own here if you need more.
+SNAPSHOT_FILES=(
+  .zshrc
+  .zshrc.local
+  .zshenv
+  .zprofile
+  .gitconfig
+  .npmrc
+  .ssh/config
+  .config/gh/config.yml
+  .config/atuin/config.toml
+)
+
+usage(){ awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "${BASH_SOURCE[0]}"; }
+
+# copy_if_clean <source file> <destination file>
+copy_if_clean(){
+  local source_file="$1" dest_file="$2" findings
+  if [[ -L "$source_file" ]]; then
+    warn "Skipping $source_file: it is a symlink (run install.sh to convert it first)"
+    SKIPPED=$((SKIPPED + 1))
+    return 0
+  fi
+  if findings="$("$SCRIPT_DIR/scan-secrets.sh" --path "$source_file" 2>&1)"; then
+    :
+  else
+    warn "Skipping $source_file: it looks like it holds a credential"
+    printf '%s\n' "$findings" | sed -n '/^  /p'
+    SKIPPED=$((SKIPPED + 1))
+    return 0
+  fi
+  if (( DRY_RUN )); then
+    log "Would copy $source_file"
+  else
+    mkdir -p "$(dirname "$dest_file")"
+    cp -p "$source_file" "$dest_file"
+    log "Copied $source_file"
+  fi
+  COPIED=$((COPIED + 1))
+}
+
+snapshot_files(){
+  local rel
+  for rel in "${SNAPSHOT_FILES[@]}"; do
+    [[ -f "$HOME/$rel" || -L "$HOME/$rel" ]] || continue
+    copy_if_clean "$HOME/$rel" "$DEST/home/$rel"
+  done
+}
+
+snapshot_skills(){
+  local skills_dir="$HOME/.copilot/skills" skill name file
+  [[ -d "$skills_dir" ]] || return 0
+  for skill in "$skills_dir"/*/; do
+    [[ -d "$skill" ]] || continue
+    name="$(basename "$skill")"
+    if [[ -d "$SCRIPT_DIR/.copilot/skills/$name" ]]; then continue; fi
+    while IFS= read -r -d '' file; do
+      copy_if_clean "$file" "$DEST/home/.copilot/skills/${file#"$skills_dir"/}"
+    done < <(find "$skill" -type f -print0)
+  done
+}
+
+snapshot_brewfile(){
+  command -v brew >/dev/null 2>&1 || return 0
+  if (( DRY_RUN )); then
+    log "Would write $DEST/Brewfile with brew bundle dump"
+    return 0
+  fi
+  brew bundle dump --force --describe --file="$DEST/Brewfile" >/dev/null
+  log "Wrote $DEST/Brewfile (taps, formulae and casks installed here)"
+}
+
+main(){
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --dry-run)     DRY_RUN=1 ;;
+      --with-skills) WITH_SKILLS=1 ;;
+      -h|--help)     usage; exit 0 ;;
+      *)             usage >&2; exit 2 ;;
+    esac
+  done
+  init_homebrew || true
+  DEST="$(private_overlay_dir)"
+  case "$DEST/" in
+    "$SCRIPT_DIR"/*) err "$DEST is inside the public dotfiles repo; choose a separate private location"; exit 1 ;;
+  esac
+  section "Snapshot into $DEST"
+  if (( ! DRY_RUN )); then
+    mkdir -p "$DEST/home"
+    if [[ ! -d "$DEST/.git" ]]; then git -C "$DEST" init -q && log "Initialised a git repo in $DEST (keep it PRIVATE)"; fi
+  fi
+  snapshot_files
+  if (( WITH_SKILLS )); then snapshot_skills; fi
+  snapshot_brewfile
+  log "$COPIED file(s) copied, $SKIPPED skipped"
+  if (( ! DRY_RUN )); then
+    log "Review: git -C '$DEST' status && git -C '$DEST' diff"
+    log "Then commit and push to a PRIVATE repository, for example: gh repo create dotfiles-private --private --source '$DEST' --push"
+  fi
+}
+
+main "$@"

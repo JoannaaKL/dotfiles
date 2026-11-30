@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Scans every commit that is new to the remote before it is published. This covers merge
+# commits (which skip pre-commit) and secrets added and removed within the same push.
+set -euo pipefail
+
+remote="$1"
+scanner="$(git rev-parse --show-toplevel)/scan-secrets.sh"
+[[ -x "$scanner" ]] || exit 0
+
+status=0
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+  case "$local_sha" in 0000000000*) continue ;; esac
+  "$scanner" --history "$local_sha" --not "--remotes=$remote" || status=$?
+done
+exit "$status"
