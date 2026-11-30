@@ -187,6 +187,34 @@ t_scan_netrc_flags_literal_passwords_not_variables(){
   assert_lacks "$out" "literalsecret1"
 }
 
+t_scan_flags_netrc_entries_split_across_lines(){
+  new_repo "$WORK/s4b"
+  cd "$WORK/s4b"
+  printf 'notes\nmachine %s\n  login nobody\n  password %s\n' proxy.example.test literalsecret1 > split.txt
+  printf 'machine %s login nobody\npassword %s\n' proxy.example.test literalsecret2 > mixed.txt
+  printf 'machine learning is fun\nthe password must be long\n' > prose.txt
+  printf 'machine %s\nlogin nobody\npassword <token>\n' proxy.example.test > placeholder.txt
+  printf 'password %s\n' literalsecret3 > alone.txt
+  printf 'machine %s\nlogin nobody\npassword %s # scan-secrets:allow\n' proxy.example.test fixturevalue > allowed.txt
+  git add prose.txt placeholder.txt alone.txt allowed.txt
+  ./scan-secrets.sh --staged
+  git add split.txt mixed.txt
+  local out
+  if out="$(./scan-secrets.sh --staged 2>&1)"; then echo "split netrc entries were not flagged"; return 1; fi
+  assert_contains "$out" "split.txt:4 [netrc-password]"
+  assert_contains "$out" "mixed.txt:2 [netrc-password]"
+  assert_lacks "$out" "literalsecret"
+  assert_lacks "$out" "prose.txt"
+  assert_lacks "$out" "placeholder.txt"
+  assert_lacks "$out" "alone.txt"
+  assert_lacks "$out" "allowed.txt"
+  git commit -q -m "add netrc fixtures"
+  assert_status 1 ./scan-secrets.sh --tracked
+  assert_status 1 ./scan-secrets.sh --history HEAD
+  assert_status 1 ./scan-secrets.sh --path split.txt
+  assert_status 0 ./scan-secrets.sh --path prose.txt placeholder.txt alone.txt allowed.txt
+}
+
 t_scan_flags_forbidden_filenames_but_not_templates(){
   new_repo "$WORK/s5"
   cd "$WORK/s5"
@@ -468,6 +496,23 @@ t_netrc_is_secured_before_any_early_return_and_never_leaks_the_token(){
   assert_eq "$(file_mode "$HOME/.netrc")" 600
 }
 
+t_goproxy_netrc_is_not_appended_through_a_symlink(){
+  use_home netrc-link
+  use_helpers "$ROOT"
+  local token
+  token="$(fake_token)"
+  printf 'machine %s login %s password %s\n' keep.example.test nobody keepvalue > "$WORK/netrc-target"
+  chmod 644 "$WORK/netrc-target"
+  ln -s "$WORK/netrc-target" "$HOME/.netrc"
+  GOPROXY_NETRC_HOST=proxy.example.test GITHUB_TOKEN="$token" ensure_goproxy_netrc >/dev/null 2>&1
+  assert_file_lacks "$WORK/netrc-target" proxy.example.test
+  assert_eq "$(file_mode "$WORK/netrc-target")" 644
+  rm "$HOME/.netrc"
+  ln -s "$WORK/not-created" "$HOME/.netrc"
+  GOPROXY_NETRC_HOST=proxy.example.test GITHUB_TOKEN="$token" ensure_goproxy_netrc >/dev/null 2>&1
+  assert_missing "$WORK/not-created"
+}
+
 t_setup_secures_netrc_on_every_platform(){
   use_home setup-netrc
   use_helpers "$ROOT"
@@ -565,6 +610,14 @@ t_git_wrapper_layers_local_over_shared_and_tools_write_locally(){
   assert_eq "$(cksum < "$HOME/dotfiles/.gitconfig")" "$shared_before"
 }
 
+t_git_wrapper_quotes_clone_paths_with_comment_characters(){
+  use_home git-comment-chars
+  new_clone "$HOME/dot#work;x"
+  use_helpers "$HOME/dot#work;x"
+  wrap_local_file .gitconfig git >/dev/null
+  assert_eq "$(git config --get user.name)" shared
+}
+
 # ------------- Private overlay and snapshot -------------
 t_private_overlay_restores_without_overwriting(){
   use_home overlay
@@ -584,6 +637,24 @@ t_private_overlay_restores_without_overwriting(){
   assert_eq "$(file_mode "$HOME/.ssh")" 700
   assert_eq "$(file_mode "$HOME/.ssh/config")" 600
   assert_eq "$(file_mode "$HOME/.copilot/skills/demo/run.sh")" 700
+}
+
+t_private_overlay_restore_skips_paths_behind_symlinks(){
+  use_home overlay-links
+  use_helpers "$ROOT"
+  local overlay="$WORK/overlay-links"
+  fresh_dir "$overlay/home/.config/atuin"
+  printf 'private\n' > "$overlay/home/.config/atuin/config.toml"
+  printf 'plain\n' > "$overlay/home/.npmrc"
+  fresh_dir "$WORK/public-checkout"
+  ln -s "$WORK/public-checkout" "$HOME/.config"
+  DOTFILES_PRIVATE="$overlay" restore_private_overlay >/dev/null 2>&1
+  assert_empty "$(find "$WORK/public-checkout" -mindepth 1)"
+  assert_file_has "$HOME/.npmrc" plain
+  rm "$HOME/.config"
+  ln -s "$WORK/missing-dir" "$HOME/.config"
+  DOTFILES_PRIVATE="$overlay" restore_private_overlay >/dev/null 2>&1
+  assert_missing "$WORK/missing-dir"
 }
 
 t_wrap_replaces_dangling_links_and_protects_malformed_files(){
@@ -642,6 +713,27 @@ t_snapshot_refuses_an_overlay_inside_the_public_repo(){
   cd "$ROOT"
   assert_status 1 env DOTFILES_PRIVATE=private-overlay-test "$ROOT/snapshot-private.sh"
   assert_missing "$ROOT/private-overlay-test"
+}
+
+t_snapshot_never_writes_through_symlinks_in_the_overlay(){
+  use_home snapshot-links
+  printf 'export A=1\n' > "$HOME/.zshrc.local"
+  fresh_dir "$HOME/.ssh"
+  printf 'Host example\n' > "$HOME/.ssh/config"
+  fresh_dir "$WORK/snap-public"
+  fresh_dir "$WORK/snap-priv"
+  ln -s "$WORK/snap-public" "$WORK/snap-priv/home"
+  assert_status 1 env PATH="$WORK/stubs:$PATH" DOTFILES_PRIVATE="$WORK/snap-priv" "$ROOT/snapshot-private.sh"
+  assert_empty "$(find "$WORK/snap-public" -mindepth 1)"
+  rm "$WORK/snap-priv/home"
+  mkdir "$WORK/snap-priv/home"
+  ln -s "$WORK/snap-public" "$WORK/snap-priv/home/.ssh"
+  printf 'victim\n' > "$WORK/snap-victim"
+  ln -s "$WORK/snap-victim" "$WORK/snap-priv/home/.zshrc.local"
+  ln -s "$WORK/snap-victim" "$WORK/snap-priv/Brewfile"
+  PATH="$WORK/stubs:$PATH" DOTFILES_PRIVATE="$WORK/snap-priv" "$ROOT/snapshot-private.sh" >/dev/null 2>&1
+  assert_empty "$(find "$WORK/snap-public" -mindepth 1)"
+  assert_eq "$(cat "$WORK/snap-victim")" victim
 }
 
 # ------------- Doctor -------------
@@ -782,6 +874,7 @@ main(){
   run "staged token is blocked and never printed" t_scan_blocks_a_staged_token_and_never_prints_it
   run "allow marker suppresses a deliberate match" t_scan_allow_marker_suppresses_a_deliberate_match
   run "netrc literal flagged, variable allowed" t_scan_netrc_flags_literal_passwords_not_variables
+  run "netrc entry split across lines flagged in every mode" t_scan_flags_netrc_entries_split_across_lines
   run "forbidden filenames flagged, templates allowed" t_scan_flags_forbidden_filenames_but_not_templates
   run "home-path hygiene: tracked yes, history no" t_scan_hygiene_applies_to_tracked_files_not_history
   run "history finds a removed secret" t_scan_history_finds_a_secret_that_was_later_removed
@@ -801,6 +894,7 @@ main(){
   run "safe_link never destroys anything" t_safe_link_never_destroys_anything
   run "secure_file tightens files, skips symlinks" t_secure_file_tightens_files_and_skips_symlinks
   run "netrc secured before early returns, token not leaked" t_netrc_is_secured_before_any_early_return_and_never_leaks_the_token
+  run "goproxy netrc entry is not appended through a symlink" t_goproxy_netrc_is_not_appended_through_a_symlink
   run "setup secures .netrc on every platform" t_setup_secures_netrc_on_every_platform
   run "apt setup installs gh, only warns when unavailable" t_apt_setup_installs_gh_and_only_warns_when_it_is_unavailable
   printf '\nLocal wrappers\n'
@@ -808,12 +902,15 @@ main(){
   run "legacy symlink: clean converted, dirty kept" t_zsh_wrapper_converts_a_clean_legacy_symlink_but_keeps_a_dirty_one
   run "foreign symlink kept, plain file backed up" t_zsh_wrapper_leaves_foreign_symlinks_and_backs_up_plain_files
   run "git wrapper: local over shared, tool writes stay local" t_git_wrapper_layers_local_over_shared_and_tools_write_locally
+  run "git include path with # and ; is quoted" t_git_wrapper_quotes_clone_paths_with_comment_characters
   run "dangling links replaced, malformed markers protected" t_wrap_replaces_dangling_links_and_protects_malformed_files
   run "git hooks respect a global hooksPath" t_enable_git_hooks_respects_a_global_hooks_path
   printf '\nPrivate overlay\n'
   run "overlay restores without overwriting, owner-only" t_private_overlay_restores_without_overwriting
+  run "overlay restore skips paths behind symlinks" t_private_overlay_restore_skips_paths_behind_symlinks
   run "snapshot copies clean files, skips credentials" t_snapshot_copies_clean_files_and_skips_credentials
   run "snapshot refuses an overlay inside the repo" t_snapshot_refuses_an_overlay_inside_the_public_repo
+  run "snapshot never writes through symlinks in the overlay" t_snapshot_never_writes_through_symlinks_in_the_overlay
   printf '\nDoctor\n'
   run "doctor reports permissions, identity files, tool-written links" t_doctor_reports_loose_permissions_bad_identity_files_and_tool_written_links
   printf '\nInstaller\n'

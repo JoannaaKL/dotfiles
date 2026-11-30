@@ -12,9 +12,10 @@
 #   --dry-run      show what would be copied
 #   --with-skills  also copy ~/.copilot/skills directories this repo does not track
 #
-# Only files that pass the credential rules of scan-secrets.sh are copied, and symlinks are
-# skipped. Keys, tokens and password stores never belong here: keep them in a password
-# manager (for example 1Password), including the SSH keys behind ~/.ssh/config.
+# Only files that pass the credential rules of scan-secrets.sh are copied. Symlinks are skipped,
+# and nothing is written through a symlink inside the overlay. Keys, tokens and password
+# stores never belong here: keep them in a password manager (for example 1Password), including
+# the SSH keys behind ~/.ssh/config.
 
 set -euo pipefail
 IFS=$'\n\t'
@@ -46,9 +47,16 @@ usage(){ awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "
 
 # copy_if_clean <source file> <destination file>
 copy_if_clean(){
-  local source_file="$1" dest_file="$2" findings
+  local source_file="$1" dest_file="$2" findings link
   if [[ -L "$source_file" ]]; then
     warn "Skipping $source_file: it is a symlink (run install.sh to convert it first)"
+    SKIPPED=$((SKIPPED + 1))
+    return 0
+  fi
+  # cp follows a symlink at the destination or in its parents, which could write this
+  # machine's files into a public checkout or over an unrelated file.
+  if link="$(symlink_below "$DEST" "${dest_file#"$DEST"/}")"; then
+    warn "Skipping $source_file: $link is a symlink, so the copy could land outside the overlay"
     SKIPPED=$((SKIPPED + 1))
     return 0
   fi
@@ -93,6 +101,10 @@ snapshot_skills(){
 
 snapshot_brewfile(){
   command -v brew >/dev/null 2>&1 || return 0
+  if [[ -L "$DEST/Brewfile" ]]; then
+    warn "Skipping the Brewfile: $DEST/Brewfile is a symlink, so the dump could overwrite its target"
+    return 0
+  fi
   if (( DRY_RUN )); then
     log "Would write $DEST/Brewfile with brew bundle dump"
     return 0
@@ -102,7 +114,7 @@ snapshot_brewfile(){
 }
 
 main(){
-  local arg repo_physical
+  local arg repo_physical link
   for arg in "$@"; do
     case "$arg" in
       --dry-run)     DRY_RUN=1 ;;
@@ -117,6 +129,10 @@ main(){
   case "$DEST/" in
     "$repo_physical"/*) err "$DEST is inside the public dotfiles repo ($repo_physical); choose a separate private location"; exit 1 ;;
   esac
+  if link="$(symlink_below "$DEST" home)"; then
+    err "$link is a symlink; the overlay's home/ must be a real directory inside $DEST"
+    exit 1
+  fi
   section "Snapshot into $DEST"
   if (( ! DRY_RUN )); then
     mkdir -p "$DEST/home"
