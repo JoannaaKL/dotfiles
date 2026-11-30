@@ -92,8 +92,9 @@ The `install.sh` script performs the following actions:
 1. **Preflight checks** - Verifies `git` and `curl` (and Homebrew on macOS)
 2. **Packages**
    - **macOS**: `brew bundle --no-upgrade` with the [Brewfile](Brewfile), so tools that are already installed are not upgraded, plus the Copilot CLI cask when `copilot` is missing
-   - **Linux/Codespaces**: one `apt-get install` for whatever is missing (`bat` is exposed as `bat` although Debian names it `batcat`)
-3. **Private overlay** (optional) - Restores files from `~/.dotfiles-private/home` (mode 600) where the target does not exist yet; the overlay's `Brewfile` is installed as the last step
+   - **Linux/Codespaces**: one `apt-get install` for whatever is missing (`bat` is exposed as `bat` although Debian names it `batcat`), then `gh` on its own because the shared `.gitconfig` calls `gh auth git-credential` and not every apt release has it; a failure only warns
+   - Every platform: an existing `~/.netrc` is set to mode 600 first
+3. **Private overlay** (optional) - Restores files from `~/.dotfiles-private/home` (owner-only: mode 600, or 700 for files that are executable in the overlay) where the target does not exist yet; the overlay's `Brewfile` is installed as the last step
 4. **Symlinks** - `.tmux.conf`, `.spaceship.zsh`, `.gitmessage` and the global ignore file `.gitignore_global` (as `~/.gitignore`). Existing files are backed up. A symlink that points somewhere else, for example into another clone, is left alone; `DOTFILES_FORCE=1 ./install.sh` repoints it
 5. **Local config files** - `~/.zshrc` and `~/.gitconfig` (see [Local config and safety](#local-config-and-safety)) and a private `~/.zshrc.local` created from the template
 6. **Tools** - Neovim config, Oh My Zsh (cloned, not piped from `curl`), the Spaceship theme, and the Meslo Nerd Font on Linux workstations (macOS gets it from the Brewfile, Codespaces renders fonts in the client)
@@ -134,9 +135,12 @@ Safety nets:
   denylist cannot be read. Private patterns (internal hostnames) must not appear in a public
   repo, so list them one regex per line in the untracked `~/.config/dotfiles/denylist`. It is a
   backstop, not proof that nothing sensitive is present.
-- **Git hooks** (`.githooks`) run the scanner on `pre-commit` (the index) and `pre-push` (every new
-  commit, which also covers merge commits and a secret added then removed). `--no-verify` skips
-  them; GitHub secret scanning with push protection is the server-side backstop.
+- **Git hooks** (`.githooks`) run the scanner on `pre-commit` (the index) and `pre-push` (every commit
+  the remote does not have yet, which also covers merge commits and a secret added then removed).
+  The push boundary is the SHA the remote advertises, never a possibly stale remote-tracking ref,
+  and a new branch is scanned in full. Both hooks fail closed: a missing or non-executable scanner
+  blocks the commit or push. `--no-verify` skips them; GitHub secret scanning with push
+  protection is the server-side backstop.
 - **`./doctor.sh`** reports tool-written edits behind symlinks, loose permissions on `~/.netrc`,
   `~/.ssh` keys and `~/.zshrc.local`, and `IdentityFile` paths that do not exist. `--fix` only
   runs `chmod`; `--time` also measures zsh startup.
@@ -160,7 +164,7 @@ Safety nets:
    git clone <your private repo> ~/.dotfiles-private   # optional overlay
    ~/dotfiles/install.sh
    ```
-   `install.sh` restores overlay files (owner-only, mode 600) only where the target is missing and
+   `install.sh` restores overlay files (owner-only: 600, or 700 for executables) only where the target is missing and
    refreshes the managed blocks for the new location. It installs the overlay's `Brewfile` last,
    and a failing entry there only warns, so it can never block the links and wrappers.
 4. Sign in again (`gh auth login`, `copilot login`), restore keys and tokens from the password

@@ -296,7 +296,6 @@ ensure_goproxy_netrc(){
 # ------------- Packages -------------
 macos_setup(){
   log "*** macOS setup ***"
-  ensure_goproxy_netrc
   require_homebrew || return 1
   # --no-upgrade keeps an install from bumping tools that are already present. A package that
   # fails to install must not stop the links and wrappers, so it only warns.
@@ -317,7 +316,7 @@ link_batcat(){
 
 apt_setup(){
   log "*** Linux (apt) setup ***"
-  command -v apt-get >/dev/null 2>&1 || { err "apt-get not found; install tmux bat ripgrep neovim fzf jq shellcheck zsh unzip yourself"; return 1; }
+  command -v apt-get >/dev/null 2>&1 || { err "apt-get not found; install tmux bat ripgrep neovim fzf jq shellcheck zsh unzip gh yourself"; return 1; }
   local wanted=(tmux:tmux bat:bat rg:ripgrep nvim:neovim fzf:fzf jq:jq shellcheck:shellcheck zsh:zsh unzip:unzip)
   local missing=() entry bin
   for entry in "${wanted[@]}"; do
@@ -333,11 +332,18 @@ apt_setup(){
   else
     log "Base packages $ALREADY_INSTALLED_MSG"
   fi
+  # The shared .gitconfig calls `gh auth git-credential`. gh is not in every apt release, so a
+  # failure only warns.
+  if ! command -v gh >/dev/null 2>&1; then
+    sudo apt-get install -y gh || warn "Could not install gh from apt; see https://cli.github.com (the git credential helper needs it)"
+  fi
   link_batcat
   log "*** Linux setup done ***"
 }
 
+# Credential file permissions are tightened first, on every platform.
 setup(){
+  ensure_goproxy_netrc
   case "$(uname -s)" in
     Darwin) macos_setup ;;
     Linux)  apt_setup ;;
@@ -351,8 +357,32 @@ setup(){
 # Create it with snapshot-private.sh. Keys and tokens belong in a password manager.
 private_overlay_dir(){ printf '%s' "${DOTFILES_PRIVATE:-$HOME/.dotfiles-private}"; }
 
+# physical_path <path>: absolute path with symlinks resolved, even when the tail does not exist
+# yet, so a destination can be compared with a repository by where it really is. Paths with a
+# ".." component are refused instead of guessed at.
+physical_path(){
+  local path="$1" tail="" dir
+  case "$path" in
+    /*) ;;
+    *)  path="$PWD/$path" ;;
+  esac
+  case "/$path/" in
+    */../*) err "Refusing a path with a '..' component: $1"; return 1 ;;
+  esac
+  while [[ "$path" != / && "$path" == */ ]]; do path="${path%/}"; done
+  while [[ ! -d "$path" ]]; do
+    tail="/${path##*/}$tail"
+    path="${path%/*}"
+    if [[ -z "$path" ]]; then path=/; fi
+  done
+  dir="$(cd "$path" && pwd -P)"
+  tail="${dir%/}$tail"
+  printf '%s' "${tail:-/}"
+}
+
 # restore_private_overlay: copy files from the overlay's home/ tree into $HOME where the
-# target does not exist yet, owner-only (mode 600). Nothing is overwritten or symlinked.
+# target does not exist yet, owner-only (600, or 700 for files that are executable in the
+# overlay). Nothing is overwritten or symlinked.
 restore_private_overlay(){
   local overlay rel dest count=0
   overlay="$(private_overlay_dir)"
@@ -369,7 +399,7 @@ restore_private_overlay(){
     fi
     mkdir -p "$(dirname "$dest")"
     cp -p "$overlay/home/$rel" "$dest"
-    chmod 600 "$dest"
+    if [[ -x "$overlay/home/$rel" ]]; then chmod 700 "$dest"; else chmod 600 "$dest"; fi
     count=$((count + 1))
     log "Restored $dest"
   done < <(cd "$overlay/home" && find . -type f -print0)

@@ -17,18 +17,27 @@ export GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.test
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.test
 export STUB_LOG="$WORK/stub.log"
-unset CODESPACES DOTFILES_PRIVATE DOTFILES_FORCE GOPROXY_NETRC_HOST GITHUB_TOKEN SCAN_SECRETS_DENYLIST ZSH STUB_BREW_FAIL
+unset CODESPACES DOTFILES_PRIVATE DOTFILES_FORCE GOPROXY_NETRC_HOST GITHUB_TOKEN SCAN_SECRETS_DENYLIST ZSH STUB_BREW_FAIL STUB_APT_FAIL
+# Ambient git settings (and the repo a calling hook points at) must not reach the fixtures.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_GLOBAL
 mkdir -p "$HOME" "$WORK/stubs"
 
 PASSED=0
 FAILED=0
 
 # ------------- Harness -------------
-# run <name> <function>: the function runs in a subshell with errexit; any failure fails the test.
+# run <name> <function>: the function runs in a subshell with errexit, so its first failing
+# step stops it. The status is captured from a plain assignment with errexit off in the parent:
+# inside an if condition, bash 5 ignores errexit in the subshell, and a failing step followed
+# by a passing one would be counted as a pass.
 run(){
-  local name="$1" output
+  local name="$1" output status
   shift
-  if output="$( ( set -euo pipefail; "$@" ) 2>&1 )"; then
+  set +e
+  output="$( ( set -euo pipefail; "$@" ) 2>&1 )"
+  status=$?
+  set -e
+  if [ "$status" -eq 0 ]; then
     PASSED=$((PASSED + 1))
     printf '  ok    %s\n' "$name"
   else
@@ -107,8 +116,8 @@ copy_repo(){
 make_stubs(){
   local name
   for name in sudo apt-get; do
-    # shellcheck disable=SC2016  # $* and $STUB_LOG belong to the generated stub.
-    printf '#!/bin/sh\necho "%s $*" >> "$STUB_LOG"\nexit 0\n' "$name" > "$WORK/stubs/$name"
+    # shellcheck disable=SC2016  # $*, $STUB_LOG and $STUB_APT_FAIL belong to the generated stub.
+    printf '#!/bin/sh\necho "%s $*" >> "$STUB_LOG"\nif [ -n "${STUB_APT_FAIL:-}" ]; then case "$*" in *"$STUB_APT_FAIL"*) exit 1 ;; esac; fi\nexit 0\n' "$name" > "$WORK/stubs/$name"
   done
   cat > "$WORK/stubs/brew" <<'EOF'
 #!/bin/sh
@@ -357,6 +366,35 @@ t_pre_push_hook_blocks_a_secret_added_then_removed(){
   if git push -q origin HEAD:refs/heads/main >/dev/null 2>&1; then echo "push containing a secret in history was not blocked"; return 1; fi
 }
 
+t_hooks_fail_closed_when_the_scanner_is_unavailable(){
+  git init -q --bare "$WORK/remote-closed.git"
+  new_repo "$WORK/h3"
+  cd "$WORK/h3"
+  git config core.hooksPath .githooks
+  git remote add origin "$WORK/remote-closed.git"
+  chmod -x scan-secrets.sh
+  printf 'plain\n' > a.txt
+  git add a.txt
+  if git commit -q -m plain >/dev/null 2>&1; then echo "commit passed without a scanner"; return 1; fi
+  git -c core.hooksPath=/dev/null commit -q -m plain
+  if git push -q origin HEAD:refs/heads/main >/dev/null 2>&1; then echo "push passed without a scanner"; return 1; fi
+}
+
+t_pre_push_ignores_stale_tracking_refs_and_scans_a_new_remote_ref_in_full(){
+  git init -q --bare "$WORK/remote-stale.git"
+  new_repo "$WORK/h4"
+  cd "$WORK/h4"
+  git config core.hooksPath .githooks
+  git remote add origin "$WORK/remote-stale.git"
+  printf 'T=%s\n' "$(fake_token)" > leak.txt
+  git add leak.txt
+  git -c core.hooksPath=/dev/null commit -q -m "unscanned commit"
+  git -c core.hooksPath=/dev/null push -q origin HEAD:refs/heads/main
+  git --git-dir="$WORK/remote-stale.git" update-ref -d refs/heads/main
+  assert_eq "$(git rev-parse --verify -q refs/remotes/origin/main >/dev/null && echo stale-ref-present)" stale-ref-present
+  if git push -q origin HEAD:refs/heads/main >/dev/null 2>&1; then echo "a stale remote-tracking ref hid an unscanned commit"; return 1; fi
+}
+
 # ------------- safe_link and permissions -------------
 t_safe_link_never_destroys_anything(){
   fresh_dir "$WORK/sl"
@@ -428,6 +466,32 @@ t_netrc_is_secured_before_any_early_return_and_never_leaks_the_token(){
   secure_file(){ :; }
   GOPROXY_NETRC_HOST=proxy.example.test GITHUB_TOKEN="$token" ensure_goproxy_netrc >/dev/null
   assert_eq "$(file_mode "$HOME/.netrc")" 600
+}
+
+t_setup_secures_netrc_on_every_platform(){
+  use_home setup-netrc
+  use_helpers "$ROOT"
+  local os
+  for os in Darwin Linux; do
+    mkdir -p "$WORK/os-$os"
+    printf '#!/bin/sh\necho %s\n' "$os" > "$WORK/os-$os/uname"
+    chmod +x "$WORK/os-$os/uname"
+    printf 'machine %s login %s password %s\n' old.example.test nobody oldvalue > "$HOME/.netrc"
+    chmod 644 "$HOME/.netrc"
+    PATH="$WORK/os-$os:$WORK/stubs:$PATH" setup >/dev/null 2>&1
+    assert_eq "$(file_mode "$HOME/.netrc")" 600
+  done
+}
+
+t_apt_setup_installs_gh_and_only_warns_when_it_is_unavailable(){
+  use_home apt-gh
+  use_helpers "$ROOT"
+  mkdir -p "$WORK/apt-bin"
+  cp "$WORK/stubs/sudo" "$WORK/stubs/apt-get" "$WORK/apt-bin/"
+  : > "$STUB_LOG"
+  PATH="$WORK/apt-bin" apt_setup >/dev/null
+  assert_file_has "$STUB_LOG" "apt-get install -y gh"
+  STUB_APT_FAIL="install -y gh" PATH="$WORK/apt-bin" apt_setup >/dev/null
 }
 
 # ------------- Local wrappers -------------
@@ -511,11 +575,15 @@ t_private_overlay_restores_without_overwriting(){
   printf 'registry=https://registry.example.test\n' > "$overlay/home/.npmrc"
   chmod 644 "$overlay/home/.ssh/config" "$overlay/home/.npmrc"
   printf 'mine\n' > "$HOME/.npmrc"
+  mkdir -p "$overlay/home/.copilot/skills/demo"
+  printf '#!/bin/sh\n' > "$overlay/home/.copilot/skills/demo/run.sh"
+  chmod 755 "$overlay/home/.copilot/skills/demo/run.sh"
   DOTFILES_PRIVATE="$overlay" restore_private_overlay >/dev/null
   assert_file_has "$HOME/.ssh/config" "Host example"
   assert_file_has "$HOME/.npmrc" "mine"
   assert_eq "$(file_mode "$HOME/.ssh")" 700
   assert_eq "$(file_mode "$HOME/.ssh/config")" 600
+  assert_eq "$(file_mode "$HOME/.copilot/skills/demo/run.sh")" 700
 }
 
 t_wrap_replaces_dangling_links_and_protects_malformed_files(){
@@ -566,7 +634,13 @@ t_snapshot_copies_clean_files_and_skips_credentials(){
 
 t_snapshot_refuses_an_overlay_inside_the_public_repo(){
   use_home snapshot-inside
+  trap 'rm -rf "$ROOT/private-overlay-test"' EXIT
+  ln -s "$ROOT" "$WORK/link-to-repo"
   assert_status 1 env DOTFILES_PRIVATE="$ROOT/private-overlay-test" "$ROOT/snapshot-private.sh"
+  assert_status 1 env DOTFILES_PRIVATE="$WORK/link-to-repo/private-overlay-test" "$ROOT/snapshot-private.sh"
+  assert_status 1 env DOTFILES_PRIVATE="$ROOT/sub/../private-overlay-test" "$ROOT/snapshot-private.sh"
+  cd "$ROOT"
+  assert_status 1 env DOTFILES_PRIVATE=private-overlay-test "$ROOT/snapshot-private.sh"
   assert_missing "$ROOT/private-overlay-test"
 }
 
@@ -721,10 +795,14 @@ main(){
   printf '\nHooks\n'
   run "pre-commit blocks secrets, allows clean commits" t_pre_commit_hook_blocks_secrets_and_allows_clean_commits
   run "pre-push blocks a secret added then removed" t_pre_push_hook_blocks_a_secret_added_then_removed
+  run "hooks fail closed when the scanner is unavailable" t_hooks_fail_closed_when_the_scanner_is_unavailable
+  run "pre-push ignores stale tracking refs, scans a new ref in full" t_pre_push_ignores_stale_tracking_refs_and_scans_a_new_remote_ref_in_full
   printf '\nLinking and permissions\n'
   run "safe_link never destroys anything" t_safe_link_never_destroys_anything
   run "secure_file tightens files, skips symlinks" t_secure_file_tightens_files_and_skips_symlinks
   run "netrc secured before early returns, token not leaked" t_netrc_is_secured_before_any_early_return_and_never_leaks_the_token
+  run "setup secures .netrc on every platform" t_setup_secures_netrc_on_every_platform
+  run "apt setup installs gh, only warns when unavailable" t_apt_setup_installs_gh_and_only_warns_when_it_is_unavailable
   printf '\nLocal wrappers\n'
   run "zsh wrapper keeps tool appends, follows a moved clone" t_zsh_wrapper_survives_tool_appends_and_a_moved_clone
   run "legacy symlink: clean converted, dirty kept" t_zsh_wrapper_converts_a_clean_legacy_symlink_but_keeps_a_dirty_one
