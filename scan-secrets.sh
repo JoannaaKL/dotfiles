@@ -22,6 +22,10 @@ IFS=$'\n\t'
 # Byte-wise matching: binary or invalid UTF-8 content must not break cut or grep.
 export LC_ALL=C
 
+# The user's git settings (color.ui=always, grep.column, log.showRoot=false, ...) must not change
+# the output this script parses, so every git call below gets plain-output overrides.
+git(){ command git -c color.ui=never -c color.grep=never -c grep.column=false -c log.showRoot=true "$@"; }
+
 ALLOW_MARKER="scan-secrets:allow"
 FINDINGS=0
 SEEN=$'\n'
@@ -35,13 +39,14 @@ private-key@@-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----
 netrc-password@@machine[[:space:]]+[^[:space:]]+[[:space:]]+login[[:space:]]+[^[:space:]]+[[:space:]]+password[[:space:]]+[^$%[:space:]"'}]+
 npm-auth-token@@_(auth(Token)?|password)[[:space:]]*=[[:space:]]*[^$[:space:]]{8,}
 entra-tenant-id@@(login\.microsoftonline\.com|login\.windows\.net|sts\.windows\.net)/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}
-i:credential-assignment@@(pass(word|wd)|mysql_pwd|secret|token|api[_-]?key)["']?[[:space:]]*[:=][[:space:]]*["'][^"'$<{%[:space:]][^"'$[:space:]]{7,}["']
-i:credential-unquoted@@(pass(word|wd)|mysql_pwd|secret|token|api[_-]?key)["']?[[:space:]]*[:=][[:space:]]*[A-Za-z_.+/=-]*[0-9][A-Za-z0-9+/=_.-]{7,}
+i:credential-assignment@@(pass(word|wd)|mysql_pwd|secret[_-]?key|secret|token|api[_-]?key)["']?[[:space:]]*[:=][[:space:]]*["'][^"'$<{%[:space:]][^"'$[:space:]]{7,}["']
+i:credential-unquoted@@(pass(word|wd)|mysql_pwd|secret[_-]?key|secret|token|api[_-]?key)["']?[[:space:]]*[:=][[:space:]]*[A-Za-z_.+/=@!#^*-]*[0-9][A-Za-z0-9+/=_.@!#^*-]{7,}
 jwt@@eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}
 i:bearer-token@@bearer[[:space:]]+[A-Za-z0-9._~+/=-]{20,}
 i:basic-auth@@authorization["']?[[:space:]]*[:=][[:space:]]*["']?basic[[:space:]]+[A-Za-z0-9+/]{8,}
 i:aws-secret-key@@secret[_-]?access[_-]?key["']?[[:space:]]*[:=][[:space:]]*["']?[A-Za-z0-9/+=]{40}
-url-credentials@@://[^/@[:space:]:$<>{}%]*:[^/@[:space:]$<>{}%"']{3,}@
+i:azure-storage-key@@(accountkey|sharedaccesskey)=[A-Za-z0-9+/]{20,}
+url-credentials@@://[^/@[:space:]:$<>{}%]*:[^/@[:space:]$<>{}%"'][^/@[:space:]$<>{}"']{2,}@
 i:azure-id-assignment@@(tenant|subscription|client)[_-]?id["']?[[:space:]]*[:=][[:space:]]*["']?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}
 EOF
 

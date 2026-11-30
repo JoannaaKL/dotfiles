@@ -150,20 +150,43 @@ has_managed_block(){
   (( begin_line < end_line ))
 }
 
+# managed_block_target <kind> <file>: the shared file that the managed block in <file> loads,
+# with $HOME and ~ expanded. Prints nothing when the block or its path cannot be read.
+managed_block_target(){
+  local kind="$1" file="$2" lead ref
+  # shellcheck disable=SC2016,SC2088  # The block stores a literal $HOME or ~, which is what is matched.
+  local home_var='$HOME/' tilde='~/'
+  case "$kind" in
+    zsh) lead='if [[ -r "' ;;
+    git) lead='path = "' ;;
+    *)   return 0 ;;
+  esac
+  ref="$(LEAD="$lead" awk -v begin="$WRAPPER_BEGIN" -v end="$WRAPPER_END" '
+    $0 == begin { inside = 1; next }
+    $0 == end   { inside = 0 }
+    inside && (i = index($0, ENVIRON["LEAD"])) {
+      rest = substr($0, i + length(ENVIRON["LEAD"]))
+      j = index(rest, "\"")
+      if (j > 0) { print substr(rest, 1, j - 1); exit }
+    }
+  ' "$file")" || return 0
+  case "$ref" in
+    "$home_var"*) ref="$HOME/${ref#"$home_var"}" ;;
+    "$tilde"*)    ref="$HOME/${ref#"$tilde"}" ;;
+  esac
+  printf '%s' "$ref"
+}
+
 # replace_managed_block <file> <block>: swap the block, keep everything else. Prints
-# "unchanged" without touching the file when the block is already current; otherwise it
-# keeps a timestamped backup first and prints "refreshed". The new content is built in a copy
-# that keeps the file's mode and owner and is renamed over the original only when complete, so
-# a failing mktemp, cp or awk, or a full disk, leaves the file exactly as it was. Callers run
-# this in a command substitution, where errexit does not apply: every step is checked here.
+# "unchanged" without touching the file when the block is already current (so a read-only file
+# is fine); otherwise it keeps a timestamped backup first and prints "refreshed". The new
+# content is built in a temporary file, given the original's mode, and renamed over the original
+# only when complete, so a failing mktemp, awk, cp or chmod, or a full disk, leaves the file
+# exactly as it was. Callers run this in a command substitution, where errexit does not apply:
+# every step is checked here.
 replace_managed_block(){
-  local file="$1" block="$2" tmp backup
+  local file="$1" block="$2" tmp backup mode
   tmp="$(mktemp "${file}.XXXXXX")" || { err "Could not create a temporary file next to $file; leaving it unchanged"; return 1; }
-  if ! cp -p "$file" "$tmp"; then
-    rm -f "$tmp"
-    err "Could not prepare an update of $file; leaving it unchanged"
-    return 1
-  fi
   if ! BLOCK="$block" awk -v begin="$WRAPPER_BEGIN" -v end="$WRAPPER_END" '
     $0 == begin { print ENVIRON["BLOCK"]; skipping = 1; next }
     $0 == end   { skipping = 0; next }
@@ -177,6 +200,11 @@ replace_managed_block(){
     rm -f "$tmp"
     printf 'unchanged'
     return 0
+  fi
+  if ! mode="$(file_mode "$file")" || ! chmod "$mode" "$tmp"; then
+    rm -f "$tmp"
+    err "Could not copy the mode of $file to its update; leaving it unchanged"
+    return 1
   fi
   backup="${file}.bak.$(date +%Y%m%d%H%M%S)"
   if ! cp -p "$file" "$backup"; then
@@ -217,7 +245,7 @@ repo_file_is_clean(){
 #   symlink anywhere else (for example another clone): leave it alone
 #   other regular file: zsh is backed up and replaced, git keeps its content below the block
 wrap_local_file(){
-  local name="$1" kind="$2" target="$HOME/$1" shared="$SCRIPT_DIR/$1" block current backup result
+  local name="$1" kind="$2" target="$HOME/$1" shared="$SCRIPT_DIR/$1" block current backup result loaded
   [[ -f "$shared" ]] || { warn "Skipping missing $shared"; return 0; }
   block="$(managed_block "$kind" "$shared")" || return 1
 
@@ -252,6 +280,13 @@ wrap_local_file(){
 
   if [[ -f "$target" ]]; then
     if has_managed_block "$target"; then
+      # A clone that was moved or deleted is followed. A second clone that still exists is not:
+      # repointing to a worktree that is deleted later would drop the whole configuration.
+      loaded="$(managed_block_target "$kind" "$target")" || loaded=""
+      if [[ -n "$loaded" && -f "$loaded" && ! "$loaded" -ef "$shared" && "${DOTFILES_FORCE:-}" != 1 ]]; then
+        warn "$target loads $loaded, another clone that still exists; leaving it (DOTFILES_FORCE=1 ./install.sh loads $shared instead)"
+        return 0
+      fi
       result="$(replace_managed_block "$target" "$block")" || return 1
       log "Managed block in $target is $result"
       return 0

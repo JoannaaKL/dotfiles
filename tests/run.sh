@@ -359,7 +359,12 @@ t_scan_covers_url_credentials_aws_keys_basic_auth_and_short_passwords(){
     'AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}' \
     'password = "<your-password>"' \
     'DB_PASSWORD="$DB_PASSWORD"' \
-    'OLDPWD=/some/where/else/entirely' > lookalikes.txt
+    'OLDPWD=/some/where/else/entirely' \
+    'url = https://user:%s@example.test/' \
+    'SECRET_KEY=get_secret_key_from_env' \
+    'SECRET_KEY=${SECRET_KEY}' \
+    'Endpoint=sb://demo.example.test/;SharedAccessKeyName=RootManageSharedAccessKey' \
+    'DefaultEndpointsProtocol=https;AccountName=demo;EndpointSuffix=core.example.test' > lookalikes.txt
   git add lookalikes.txt
   ./scan-secrets.sh --staged
   printf 'url = https://%s:%s@example.test/repo.git\n' octocat "$pw" > url.txt
@@ -369,6 +374,11 @@ t_scan_covers_url_credentials_aws_keys_basic_auth_and_short_passwords(){
   printf 'curl -H "Authorization: Basic %s"\n' "$(printf 'octocat:%s' "$pw" | base64)" > basic.sh
   printf 'DB_PASSWORD="%s"\n' 'hunter2!x' > short-quoted.sh
   printf 'MYSQL_PWD=%s\n' hunter2hunter2 > mysql.sh
+  printf 'url = https://%s:%s@example.test/r.git\n' octocat 'p%40ssw0rd99' > encoded-url.txt
+  printf 'export SECRET_KEY=%s\n' 0123456789abcdef0123456789abcdef01234567 > django.sh
+  printf 'export DB_PASSWORD=%s\n' 'P@ssw0rd!2024xx' > special.sh
+  printf 'DefaultEndpointsProtocol=https;AccountName=demo;AccountKey=%s;EndpointSuffix=core.example.test\n' "$(printf '%088d' 0 | tr 0 A)" > azure.txt
+  printf 'Endpoint=sb://demo.example.test/;SharedAccessKeyName=Root;SharedAccessKey=%s\n' "$(printf '%044d' 0 | tr 0 A)" > bus.txt
   git add -A
   if out="$(./scan-secrets.sh --staged 2>&1)"; then echo "credential shapes were not flagged"; return 1; fi
   assert_contains "$out" "url.txt:1 [url-credentials]"
@@ -378,6 +388,11 @@ t_scan_covers_url_credentials_aws_keys_basic_auth_and_short_passwords(){
   assert_contains "$out" "basic.sh:1 [basic-auth]"
   assert_contains "$out" "short-quoted.sh:1 [credential-assignment]"
   assert_contains "$out" "mysql.sh:1 [credential-unquoted]"
+  assert_contains "$out" "encoded-url.txt:1 [url-credentials]"
+  assert_contains "$out" "django.sh:1 [credential-unquoted]"
+  assert_contains "$out" "special.sh:1 [credential-unquoted]"
+  assert_contains "$out" "azure.txt:1 [azure-storage-key]"
+  assert_contains "$out" "bus.txt:1 [azure-storage-key]"
   assert_lacks "$out" "$pw"
   assert_lacks "$out" "$aws"
   assert_lacks "$out" "hunter2"
@@ -472,6 +487,38 @@ t_scan_staged_checks_every_indexed_file_name(){
   assert_contains "$out" ".netrc [forbidden-filename]"
   git rm -q --cached .netrc
   ./scan-secrets.sh --staged
+}
+
+# The scanner parses git's output, so a user's color.ui=always, grep.column or
+# log.showRoot=false must not blind it.
+t_scan_output_does_not_depend_on_ambient_git_settings(){
+  new_repo "$WORK/s17"
+  cd "$WORK/s17"
+  git config color.ui always
+  git config color.grep always
+  git config grep.column true
+  git config log.showRoot false
+  printf 'machine proxy.example.test\nlogin nobody\npassword %s\n' literalsecret1 > split.txt
+  printf 'T=%s\n' "$(fake_token)" > token.txt
+  git add split.txt token.txt
+  local out
+  if out="$(./scan-secrets.sh --staged 2>&1)"; then echo "findings were missed under ambient git settings"; return 1; fi
+  assert_contains "$out" "split.txt:3 [netrc-password]"
+  assert_contains "$out" "token.txt:1 [github-token]"
+  assert_lacks "$out" "literalsecret1"
+
+  fresh_dir "$WORK/s18"
+  git init -q "$WORK/s18"
+  cd "$WORK/s18"
+  git config log.showRoot false
+  : > .netrc
+  git add -f .netrc
+  git commit -q -m "root commit with a credential file"
+  printf 'x\n' > a.txt
+  git add a.txt
+  git commit -q -m second
+  if out="$("$ROOT/scan-secrets.sh" --history 2>&1)"; then echo "a file name in the root commit was missed"; return 1; fi
+  assert_contains "$out" ".netrc [forbidden-filename]"
 }
 
 # ------------- Hooks -------------
@@ -682,6 +729,52 @@ t_zsh_wrapper_survives_tool_appends_and_a_moved_clone(){
   assert_file_lacks "$HOME/.zshrc" "dotfiles/.zshrc"
 }
 
+# A block that loads a second clone which still exists is left alone: repointing it to a
+# worktree that is later deleted would silently drop the whole shell and git configuration.
+t_wrapper_is_not_repointed_to_a_second_live_clone(){
+  use_home second-clone
+  new_clone "$HOME/clone-a"
+  new_clone "$HOME/clone-b"
+  local kind name
+  for kind in zsh git; do
+    if [[ "$kind" == zsh ]]; then name=.zshrc; else name=.gitconfig; fi
+    use_helpers "$HOME/clone-a"
+    wrap_local_file "$name" "$kind" >/dev/null 2>&1
+    assert_file_has "$HOME/$name" "/clone-a/$name"
+    use_helpers "$HOME/clone-b"
+    wrap_local_file "$name" "$kind" >/dev/null 2>&1
+    assert_file_has "$HOME/$name" "/clone-a/$name"
+    assert_file_lacks "$HOME/$name" "/clone-b/$name"
+    DOTFILES_FORCE=1 wrap_local_file "$name" "$kind" >/dev/null 2>&1
+    assert_file_has "$HOME/$name" "/clone-b/$name"
+    assert_file_lacks "$HOME/$name" "/clone-a/$name"
+    rm "$HOME/$name"
+  done
+}
+
+# Some people make ~/.zshrc read-only so that tools cannot append to it. A block that is
+# already current must not need a write, and a refresh must keep the mode.
+t_managed_block_refresh_works_on_a_read_only_file(){
+  use_home block-readonly
+  new_clone "$HOME/dotfiles"
+  local kind name
+  for kind in zsh git; do
+    if [[ "$kind" == zsh ]]; then name=.zshrc; else name=.gitconfig; fi
+    use_helpers "$HOME/dotfiles"
+    rm -f "$HOME/$name"
+    wrap_local_file "$name" "$kind" >/dev/null 2>&1
+    chmod 444 "$HOME/$name"
+    wrap_local_file "$name" "$kind" >/dev/null 2>&1
+    assert_eq "$(file_mode "$HOME/$name")" 444
+    mv "$HOME/dotfiles" "$HOME/moved"
+    use_helpers "$HOME/moved"
+    wrap_local_file "$name" "$kind" >/dev/null 2>&1
+    assert_file_has "$HOME/$name" "/moved/$name"
+    assert_eq "$(file_mode "$HOME/$name")" 444
+    mv "$HOME/moved" "$HOME/dotfiles"
+  done
+}
+
 t_zsh_wrapper_converts_a_clean_legacy_symlink_but_keeps_a_dirty_one(){
   use_home legacy
   new_clone "$HOME/dotfiles"
@@ -831,12 +924,12 @@ t_managed_block_refresh_leaves_the_file_intact_when_a_step_fails(){
       printf '#!/bin/sh\nexit 1\n' > "$WORK/fail-$tool/$tool"
       chmod +x "$WORK/fail-$tool/$tool"
       rc=0
-      PATH="$WORK/fail-$tool:$PATH" wrap_local_file "$name" "$kind" >/dev/null 2>&1 || rc=$?
+      DOTFILES_FORCE=1 PATH="$WORK/fail-$tool:$PATH" wrap_local_file "$name" "$kind" >/dev/null 2>&1 || rc=$?
       [ "$rc" -ne 0 ] || { echo "a failing $tool was not reported for $name"; return 1; }
       assert_eq "$(cksum < "$HOME/$name")" "$before"
       assert_empty "$(find "$HOME" -maxdepth 1 -name "$name.??????")"
     done
-    wrap_local_file "$name" "$kind" >/dev/null 2>&1
+    DOTFILES_FORCE=1 wrap_local_file "$name" "$kind" >/dev/null 2>&1
     assert_file_has "$HOME/$name" "appended by a tool"
     assert_file_has "$HOME/$name" "/moved/$name"
     assert_eq "$(file_mode "$HOME/$name")" 640
@@ -892,6 +985,21 @@ t_snapshot_keeps_files_that_a_global_ignore_would_hide(){
   PATH="$WORK/stubs:$PATH" DOTFILES_PRIVATE="$overlay" "$ROOT/snapshot-private.sh" >/dev/null 2>&1
   assert_eq "$(cat "$overlay/.gitignore")" "$before"
   assert_eq "$(grep -c 'zshrc.local' "$overlay/.gitignore")" 1
+}
+
+t_snapshot_appends_to_a_gitignore_that_lacks_a_trailing_newline(){
+  use_home snapshot-ignore-newline
+  cp "$ROOT/.gitignore_global" "$HOME/.gitignore"
+  git config --global core.excludesfile "$HOME/.gitignore"
+  printf 'export A=1\n' > "$HOME/.zshrc.local"
+  local overlay="$WORK/snap-ign-nl"
+  fresh_dir "$overlay"
+  printf '*.log' > "$overlay/.gitignore"
+  PATH="$WORK/stubs:$PATH" DOTFILES_PRIVATE="$overlay" "$ROOT/snapshot-private.sh" >/dev/null 2>&1
+  assert_eq "$(grep -cx '\*\.log' "$overlay/.gitignore")" 1
+  assert_eq "$(grep -cxF '!/home/.zshrc.local' "$overlay/.gitignore")" 1
+  git -C "$overlay" add -A
+  assert_contains "$(git -C "$overlay" ls-files)" "home/.zshrc.local"
 }
 
 t_snapshot_never_writes_through_a_symlinked_gitignore(){
@@ -950,6 +1058,14 @@ t_snapshot_refuses_an_overlay_inside_the_public_repo(){
   cd "$ROOT"
   assert_status 1 env DOTFILES_PRIVATE=private-overlay-test "$ROOT/snapshot-private.sh"
   assert_missing "$ROOT/private-overlay-test"
+  # On a case-insensitive volume (the macOS default) a differently cased path is the same
+  # directory, so a string comparison would let the overlay land inside the public repo.
+  local shouty
+  shouty="$(dirname "$ROOT")/$(basename "$ROOT" | tr '[:lower:]' '[:upper:]')"
+  if [[ "$shouty" != "$ROOT" && -d "$shouty" ]]; then
+    assert_status 1 env DOTFILES_PRIVATE="$shouty/private-overlay-test" "$ROOT/snapshot-private.sh"
+    assert_missing "$ROOT/private-overlay-test"
+  fi
 }
 
 t_snapshot_never_writes_through_symlinks_in_the_overlay(){
@@ -998,6 +1114,20 @@ t_doctor_reports_loose_permissions_bad_identity_files_and_tool_written_links(){
   assert_lacks "$out" "no private-pattern denylist"
   "$ROOT/doctor.sh" --fix >/dev/null 2>&1 || true
   assert_eq "$(file_mode "$HOME/.netrc")" 600
+}
+
+t_doctor_tells_another_live_clone_from_a_gone_one(){
+  use_home doctor-clones
+  new_clone "$HOME/other-clone"
+  use_helpers "$HOME/other-clone"
+  wrap_local_file .zshrc zsh >/dev/null 2>&1
+  local out
+  out="$("$ROOT/doctor.sh" 2>&1 || true)"
+  assert_contains "$out" "another clone that still exists"
+  assert_contains "$out" "DOTFILES_FORCE=1"
+  rm -rf "$HOME/other-clone"
+  out="$("$ROOT/doctor.sh" 2>&1 || true)"
+  assert_contains "$out" "a clone that is gone"
 }
 
 # ------------- Installer -------------
@@ -1236,6 +1366,7 @@ main(){
   run "history flags a credential file added by a merge" t_scan_history_flags_a_forbidden_file_introduced_by_a_merge
   run "binary files are scanned as text" t_scan_finds_credentials_in_binary_files
   run "staged scan checks every indexed file name" t_scan_staged_checks_every_indexed_file_name
+  run "scanner output does not depend on ambient git settings" t_scan_output_does_not_depend_on_ambient_git_settings
   printf '\nHooks\n'
   run "pre-commit blocks secrets, allows clean commits" t_pre_commit_hook_blocks_secrets_and_allows_clean_commits
   run "pre-push blocks a secret added then removed" t_pre_push_hook_blocks_a_secret_added_then_removed
@@ -1250,24 +1381,28 @@ main(){
   run "apt setup installs gh, only warns when unavailable" t_apt_setup_installs_gh_and_only_warns_when_it_is_unavailable
   printf '\nLocal wrappers\n'
   run "zsh wrapper keeps tool appends, follows a moved clone" t_zsh_wrapper_survives_tool_appends_and_a_moved_clone
+  run "a block is not repointed to a second live clone" t_wrapper_is_not_repointed_to_a_second_live_clone
   run "legacy symlink: clean converted, dirty kept" t_zsh_wrapper_converts_a_clean_legacy_symlink_but_keeps_a_dirty_one
   run "foreign symlink kept, plain file backed up" t_zsh_wrapper_leaves_foreign_symlinks_and_backs_up_plain_files
   run "git wrapper: local over shared, tool writes stay local" t_git_wrapper_layers_local_over_shared_and_tools_write_locally
   run "git include path with # and ; is quoted" t_git_wrapper_quotes_clone_paths_with_comment_characters
   run "dangling links replaced, malformed markers protected" t_wrap_replaces_dangling_links_and_protects_malformed_files
   run "managed block refresh leaves the file intact when a step fails" t_managed_block_refresh_leaves_the_file_intact_when_a_step_fails
+  run "managed block refresh works on a read-only file" t_managed_block_refresh_works_on_a_read_only_file
   run "git hooks respect a global hooksPath" t_enable_git_hooks_respects_a_global_hooks_path
   printf '\nPrivate overlay\n'
   run "overlay restores without overwriting, owner-only" t_private_overlay_restores_without_overwriting
   run "overlay restore skips paths behind symlinks" t_private_overlay_restore_skips_paths_behind_symlinks
   run "snapshot copies clean files, skips credentials" t_snapshot_copies_clean_files_and_skips_credentials
   run "snapshot keeps files a global ignore would hide" t_snapshot_keeps_files_that_a_global_ignore_would_hide
+  run "snapshot appends to a gitignore without a trailing newline" t_snapshot_appends_to_a_gitignore_that_lacks_a_trailing_newline
   run "snapshot never writes through a symlinked .gitignore" t_snapshot_never_writes_through_a_symlinked_gitignore
   run "snapshot reports overlay files it did not refresh" t_snapshot_reports_overlay_files_it_did_not_refresh
   run "snapshot refuses an overlay inside the repo" t_snapshot_refuses_an_overlay_inside_the_public_repo
   run "snapshot never writes through symlinks in the overlay" t_snapshot_never_writes_through_symlinks_in_the_overlay
   printf '\nDoctor\n'
   run "doctor reports permissions, identity files, tool-written links" t_doctor_reports_loose_permissions_bad_identity_files_and_tool_written_links
+  run "doctor tells another live clone from a gone one" t_doctor_tells_another_live_clone_from_a_gone_one
   printf '\nInstaller\n'
   run "end to end, second run changes nothing" t_install_end_to_end_and_second_run_changes_nothing
   run "clean legacy symlinks are migrated" t_install_migrates_clean_legacy_symlinks
