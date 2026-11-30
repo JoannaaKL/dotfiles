@@ -366,6 +366,41 @@ t_scan_history_flags_forbidden_filenames_even_after_removal(){
   assert_contains "$out" ".netrc [forbidden-filename]"
 }
 
+t_scan_history_flags_a_forbidden_file_introduced_by_a_merge(){
+  new_repo "$WORK/s12"
+  cd "$WORK/s12"
+  git checkout -q -b side
+  printf 'x\n' > side.txt
+  git add side.txt
+  git commit -q -m side
+  git checkout -q -
+  printf 'y\n' > main.txt
+  git add main.txt
+  git commit -q -m main
+  git merge -q --no-ff --no-commit side
+  : > .netrc
+  git add -f .netrc
+  git commit -q -m "merge with a stray credential file"
+  local out
+  if out="$(./scan-secrets.sh --history 2>&1)"; then echo "a forbidden file added in a merge was not flagged"; return 1; fi
+  assert_contains "$out" ".netrc [forbidden-filename]"
+}
+
+t_scan_finds_credentials_in_binary_files(){
+  new_repo "$WORK/s13"
+  cd "$WORK/s13"
+  printf 'AB\0 %s\0 tail\n' "$(fake_token)" > blob.bin
+  git add blob.bin
+  local out
+  if out="$(./scan-secrets.sh --staged 2>&1)"; then echo "a token in a binary file was not flagged"; return 1; fi
+  assert_contains "$out" "blob.bin:1 [github-token]"
+  assert_lacks "$out" "ghp_"
+  git commit -q -m "add blob"
+  assert_status 1 ./scan-secrets.sh --tracked
+  assert_status 1 ./scan-secrets.sh --history HEAD
+  assert_status 1 ./scan-secrets.sh --path blob.bin
+}
+
 # ------------- Hooks -------------
 t_pre_commit_hook_blocks_secrets_and_allows_clean_commits(){
   new_repo "$WORK/h1"
@@ -763,6 +798,7 @@ prepare_install_home(){ # prepare_install_home <name>: a HOME with Oh My Zsh and
   use_helpers "$ROOT"
   mkdir -p "$HOME/.oh-my-zsh/custom/themes/spaceship-prompt"
   : > "$HOME/.oh-my-zsh/oh-my-zsh.sh"
+  : > "$HOME/.oh-my-zsh/custom/themes/spaceship-prompt/spaceship.zsh-theme"
   export PATH="$WORK/stubs:$PATH" CODESPACES=true
 }
 
@@ -860,6 +896,40 @@ t_oh_my_zsh_partial_directory_is_repaired_keeping_custom_content(){
   assert_empty "$(find "$HOME" -maxdepth 1 -name '.oh-my-zsh.partial.*')"
 }
 
+t_spaceship_incomplete_directory_is_moved_aside_and_the_theme_is_linked(){
+  use_home spaceship
+  local origin="$WORK/spaceship-origin" themes="$HOME/.oh-my-zsh/custom/themes" aside
+  fresh_dir "$origin"
+  git init -q "$origin"
+  printf '# theme\n' > "$origin/spaceship.zsh-theme"
+  git -C "$origin" add -A
+  git -C "$origin" commit -q -m theme
+  mkdir -p "$themes/spaceship-prompt"
+  printf 'mine\n' > "$themes/spaceship-prompt/marker"
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$origin.insteadOf" GIT_CONFIG_VALUE_0=https://github.com/spaceship-prompt/spaceship-prompt.git
+  # shellcheck source=/dev/null
+  source "$ROOT/install.sh"
+  install_spaceship >/dev/null 2>&1
+  assert_exists "$themes/spaceship-prompt/spaceship.zsh-theme"
+  assert_eq "$(readlink "$themes/spaceship.zsh-theme")" "$themes/spaceship-prompt/spaceship.zsh-theme"
+  aside="$(find "$themes" -maxdepth 1 -name 'spaceship-prompt.partial.*')"
+  assert_file_has "$aside/marker" mine
+  rm "$themes/spaceship.zsh-theme"
+  install_spaceship >/dev/null 2>&1
+  assert_symlink "$themes/spaceship.zsh-theme"
+  assert_eq "$(find "$themes" -maxdepth 1 -name 'spaceship-prompt.partial.*' | wc -l | tr -d ' ')" 1
+}
+
+t_install_neovim_missing_is_a_warning_not_an_abort(){
+  use_home no-nvim
+  use_helpers "$ROOT"
+  mkdir -p "$WORK/empty-bin"
+  local out
+  out="$(PATH="$WORK/empty-bin" install_neovim 2>&1)"
+  assert_contains "$out" "Neovim is not installed"
+  assert_missing "$HOME/.config/nvim"
+}
+
 main(){
   make_stubs
   if (( $# > 0 )); then
@@ -885,6 +955,8 @@ main(){
   run "scanner fails closed when git or the denylist cannot be read" t_scan_fails_closed_when_git_cannot_answer
   run "staged scan reads the index, not the working tree" t_scan_staged_reads_the_index_not_the_working_tree
   run "history flags a removed credential file name" t_scan_history_flags_forbidden_filenames_even_after_removal
+  run "history flags a credential file added by a merge" t_scan_history_flags_a_forbidden_file_introduced_by_a_merge
+  run "binary files are scanned as text" t_scan_finds_credentials_in_binary_files
   printf '\nHooks\n'
   run "pre-commit blocks secrets, allows clean commits" t_pre_commit_hook_blocks_secrets_and_allows_clean_commits
   run "pre-push blocks a secret added then removed" t_pre_push_hook_blocks_a_secret_added_then_removed
@@ -920,6 +992,8 @@ main(){
   run "links owned by another clone are not repointed" t_install_never_repoints_links_owned_by_another_clone
   run "failing package installs never block the install" t_install_survives_failing_package_installs
   run "partial Oh My Zsh directory is repaired" t_oh_my_zsh_partial_directory_is_repaired_keeping_custom_content
+  run "incomplete Spaceship directory moved aside, theme linked" t_spaceship_incomplete_directory_is_moved_aside_and_the_theme_is_linked
+  run "missing Neovim is a warning, not an abort" t_install_neovim_missing_is_a_warning_not_an_abort
   printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
   (( FAILED == 0 ))
 }
