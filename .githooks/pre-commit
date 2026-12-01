@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Blocks a commit whose index contains credentials or machine-specific data.
+set -euo pipefail
+
+scanner="$(git rev-parse --show-toplevel)/scan-secrets.sh"
+if [[ ! -x "$scanner" ]]; then
+  echo "pre-commit: $scanner is missing or not executable, so nothing was scanned." >&2
+  echo "Restore it (chmod +x), or skip the check once with: git commit --no-verify" >&2
+  exit 1
+fi
+exec "$scanner" --staged

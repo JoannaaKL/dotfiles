@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Scans the commits a push would publish, so merge commits (which skip pre-commit) and a secret
+# added then removed within the push are covered. For an existing remote ref the boundary is the
+# SHA the remote advertised, not a local remote-tracking ref, which can be stale. A new ref, or a
+# boundary this clone does not have, scans the full history of what is being pushed.
+set -euo pipefail
+
+scanner="$(git rev-parse --show-toplevel)/scan-secrets.sh"
+if [[ ! -x "$scanner" ]]; then
+  echo "pre-push: $scanner is missing or not executable, so nothing was scanned." >&2
+  echo "Restore it (chmod +x), or skip the check once with: git push --no-verify" >&2
+  exit 1
+fi
+
+status=0
+while read -r _local_ref local_sha _remote_ref remote_sha; do
+  case "$local_sha" in 0000000000*) continue ;; esac
+  if [[ "$remote_sha" != 0000000000* ]] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+    "$scanner" --history "$local_sha" --not "$remote_sha" || status=$?
+  else
+    "$scanner" --history "$local_sha" || status=$?
+  fi
+done
+exit "$status"
