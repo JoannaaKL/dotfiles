@@ -355,10 +355,6 @@ ensure_goproxy_netrc(){
 }
 
 # ------------- Dependencies -------------
-# "<command>:<apt package>:<required|optional>": the tools these dotfiles use. install.sh
-# installs the missing ones with apt on Linux and doctor.sh checks them everywhere; on macOS
-# the Brewfile installs them. An empty apt package means apt has none: it is reported, not
-# installed. Package names are fixed here and never come from the environment.
 # shellcheck disable=SC2034  # Read by install.sh and doctor.sh, which source this file.
 DEPENDENCIES=(
   "git:git:required"
@@ -373,29 +369,21 @@ DEPENDENCIES=(
   "rg:ripgrep:optional"
   "shellcheck:shellcheck:optional"
   "unzip:unzip:optional"
-  "copilot::optional"
 )
 
-# has_command <command>: Debian and Ubuntu name the bat binary batcat.
 has_command(){
   command -v "$1" >/dev/null 2>&1 && return 0
   [[ "$1" == bat ]] && command -v batcat >/dev/null 2>&1
 }
 
-# missing_dependencies [required]: "<command>:<apt package>" for each missing tool, one per line;
-# only the required ones when asked.
-missing_dependencies(){
-  local scope="${1:-}" entry cmd pkg need
+missing_apt_packages(){
+  local entry cmd pkg
   for entry in "${DEPENDENCIES[@]}"; do
-    IFS=: read -r cmd pkg need <<< "$entry"
-    if [[ -n "$scope" && "$need" != "$scope" ]]; then continue; fi
-    if has_command "$cmd"; then continue; fi
-    printf '%s:%s\n' "$cmd" "$pkg"
+    IFS=: read -r cmd pkg _ <<< "$entry"
+    has_command "$cmd" || printf '%s\n' "$pkg"
   done
 }
 
-# as_root <command...>: run a command as root, directly or through sudo. Arguments are passed
-# as they are, never through a shell, so a package name cannot inject a command.
 as_root(){
   if [[ "${EUID:-}" == 0 ]]; then
     "$@"
@@ -407,10 +395,6 @@ as_root(){
   fi
 }
 
-# apt_install <package...>: install packages from the distribution's signed apt repositories.
-# The index is refreshed once per run. When the batch fails (gh, for one, is not in every
-# release), each package is retried alone so one unavailable package cannot block the rest.
-# Failures only warn: a package problem must not stop the links, wrappers and hooks.
 APT_UPDATED=""
 apt_install(){
   local pkg names
@@ -433,9 +417,6 @@ apt_install(){
 }
 
 # ------------- Packages -------------
-# brew_bundle <Brewfile> <label>: install what the Brewfile lists, only when something is
-# missing. --no-upgrade keeps tools that are already present at their version. A failure only
-# warns, so a stale entry cannot stop the links and wrappers.
 brew_bundle(){
   local file="$1" label="$2"
   if brew bundle check --no-upgrade --file="$file" >/dev/null 2>&1; then
@@ -450,7 +431,7 @@ macos_setup(){
   log "*** macOS setup ***"
   require_homebrew || return 1
   brew_bundle "$SCRIPT_DIR/Brewfile" "brew bundle"
-  has_command copilot || brew install --cask copilot-cli \
+  command -v copilot >/dev/null 2>&1 || brew install --cask copilot-cli \
     || warn "Could not install the Copilot CLI cask; install it yourself"
   log "*** macOS setup done ***"
 }
@@ -465,16 +446,10 @@ link_batcat(){
 
 apt_setup(){
   log "*** Linux (apt) setup ***"
-  local missing=() entry cmd pkg
-  while IFS= read -r entry; do
-    cmd="${entry%%:*}"
-    pkg="${entry#*:}"
-    if [[ -n "$pkg" ]]; then
-      missing+=("$pkg")
-    else
-      warn "$cmd is not installed and apt has no package for it; install it yourself"
-    fi
-  done < <(missing_dependencies)
+  local missing=() pkg
+  while IFS= read -r pkg; do
+    missing+=("$pkg")
+  done < <(missing_apt_packages)
   if (( ${#missing[@]} > 0 )); then
     apt_install "${missing[@]}"
   else

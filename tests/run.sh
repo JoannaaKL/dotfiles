@@ -702,11 +702,9 @@ t_apt_setup_installs_only_missing_tools_and_retries_one_at_a_time(){
   printf '#!/bin/sh\nexit 0\n' > "$WORK/apt-bin/jq"
   chmod +x "$WORK/apt-bin/jq"
   : > "$STUB_LOG"
-  out="$(PATH="$WORK/apt-bin" apt_setup 2>&1)"
+  (PATH="$WORK/apt-bin" apt_setup >/dev/null)
   assert_file_has "$STUB_LOG" "apt-get install -y git curl zsh gh tmux neovim"
   assert_file_lacks "$STUB_LOG" " jq"
-  assert_contains "$out" "copilot is not installed and apt has no package"
-  # gh is not in every apt release: the batch fails, and the other packages still go in alone.
   : > "$STUB_LOG"
   out="$(STUB_APT_FAIL=" gh" PATH="$WORK/apt-bin" apt_setup 2>&1)"
   assert_file_has "$STUB_LOG" "apt-get install -y tmux"
