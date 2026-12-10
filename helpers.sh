@@ -384,14 +384,22 @@ missing_apt_packages(){
   done
 }
 
+ROOT_ACCESS=""
+has_root_access(){
+  if [[ -z "$ROOT_ACCESS" ]]; then
+    ROOT_ACCESS=no
+    if [[ "${EUID:-}" == 0 ]] || { command -v sudo >/dev/null 2>&1 && sudo -v; }; then
+      ROOT_ACCESS=yes
+    fi
+  fi
+  [[ "$ROOT_ACCESS" == yes ]]
+}
+
 as_root(){
   if [[ "${EUID:-}" == 0 ]]; then
     "$@"
-  elif command -v sudo >/dev/null 2>&1; then
-    sudo "$@"
   else
-    err "sudo not found; cannot run as root: $*"
-    return 1
+    sudo "$@"
   fi
 }
 
@@ -405,6 +413,10 @@ apt_install(){
     return 0
   fi
   log "Installing $names"
+  if ! has_root_access; then
+    err "Installing $names needs root or sudo access; install them yourself or re-run as a user with sudo"
+    return 0
+  fi
   if [[ -z "$APT_UPDATED" ]]; then
     as_root apt-get update -y || warn "apt-get update failed; trying the install anyway"
     APT_UPDATED=1

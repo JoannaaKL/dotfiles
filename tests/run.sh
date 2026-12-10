@@ -725,6 +725,7 @@ t_preflight_installs_missing_tools_on_linux_and_points_macos_to_xcode(){
   printf '#!/bin/sh\necho Linux\n' > "$bin/uname"
   cat > "$bin/sudo" <<'EOF'
 #!/bin/sh
+[ "$1" = -v ] && exit 0
 exec "$@"
 EOF
   cat > "$bin/apt-get" <<'EOF'
@@ -762,6 +763,29 @@ EOF
   assert_eq "$rc" 1
   assert_contains "$out" "xcode-select --install"
   assert_empty "$(cat "$STUB_LOG")"
+}
+
+t_apt_install_reports_missing_sudo_access_without_running_apt(){
+  use_home no-sudo
+  use_helpers "$ROOT"
+  local bin="$WORK/no-sudo-bin" out
+  fresh_dir "$bin"
+  cp "$WORK/stubs/apt-get" "$bin/"
+  cat > "$bin/sudo" <<'EOF'
+#!/bin/sh
+echo "sudo $*" >> "$STUB_LOG"
+exit 1
+EOF
+  chmod +x "$bin/sudo"
+  : > "$STUB_LOG"
+  out="$( (PATH="$bin" apt_install curl; PATH="$bin" apt_install jq) 2>&1 )"
+  assert_contains "$out" "Installing curl needs root or sudo access"
+  assert_contains "$out" "Installing jq needs root or sudo access"
+  assert_eq "$(cat "$STUB_LOG")" "sudo -v"
+  rm "$bin/sudo"
+  out="$(PATH="$bin" apt_install curl 2>&1)"
+  assert_contains "$out" "needs root or sudo access"
+  assert_eq "$(cat "$STUB_LOG")" "sudo -v"
 }
 
 t_macos_setup_runs_brew_bundle_only_when_something_is_missing(){
@@ -1453,6 +1477,7 @@ main(){
   run "apt setup installs only missing tools, retries one at a time" t_apt_setup_installs_only_missing_tools_and_retries_one_at_a_time
   run "brew bundle runs only when something is missing" t_macos_setup_runs_brew_bundle_only_when_something_is_missing
   run "preflight installs git/curl on Linux, points macOS to xcode" t_preflight_installs_missing_tools_on_linux_and_points_macos_to_xcode
+  run "apt install without sudo access errors once, runs no apt" t_apt_install_reports_missing_sudo_access_without_running_apt
   printf '\nLocal wrappers\n'
   run "zsh wrapper keeps tool appends, follows a moved clone" t_zsh_wrapper_survives_tool_appends_and_a_moved_clone
   run "a block is not repointed to a second live clone" t_wrapper_is_not_repointed_to_a_second_live_clone
