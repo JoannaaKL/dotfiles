@@ -1,6 +1,7 @@
 # Dotfiles
 
 [![Shell Lint](https://github.com/JoannaaKL/dotfiles/actions/workflows/shellcheck.yml/badge.svg)](https://github.com/JoannaaKL/dotfiles/actions/workflows/shellcheck.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/JoannaaKL/dotfiles/badge)](https://scorecard.dev/viewer/?uri=github.com/JoannaaKL/dotfiles)
 
 Workstation and Codespaces setup for macOS and Linux. The installer configures
 Zsh, Git, tmux, Neovim, and command-line tools from the [Brewfile](Brewfile).
@@ -89,4 +90,5 @@ make doctor
 make hooks
 ```
 
-CI runs `make lint` and `make test` on every push and pull request.
+CI runs `make lint` and `make test` on Ubuntu, and the tests again under macOS
+`/bin/bash` 3.2, on every push and pull request.
