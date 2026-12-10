@@ -150,9 +150,18 @@ install_spaceship(){
 
 preflight(){
   section "Preflight checks"
-  local required=(git curl) c
-  for c in "${required[@]}"; do
-    command -v "$c" >/dev/null 2>&1 || { err "Missing required tool: $c"; exit 1; }
+  local c
+  if ! is_macos; then
+    for c in git curl; do
+      has_command "$c" || apt_install "$c"
+    done
+  fi
+  for c in git curl; do
+    if ! has_command "$c"; then
+      err "Missing required tool: $c"
+      if is_macos; then err "  Install the Xcode Command Line Tools: xcode-select --install"; fi
+      exit 1
+    fi
   done
   if is_macos; then require_homebrew || exit 1; fi
   log "Preflight OK"

@@ -31,14 +31,17 @@ usage(){ awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "
 
 check_tools(){
   section "Tools"
-  local bin
-  for bin in git curl zsh jq; do
-    if command -v "$bin" >/dev/null 2>&1; then pass "$bin"; else problem "$bin is required but missing"; fi
+  local entry bin need
+  for entry in "${DEPENDENCIES[@]}"; do
+    IFS=: read -r bin _ need <<< "$entry"
+    if has_command "$bin"; then
+      pass "$bin"
+    elif [[ "$need" == required ]]; then
+      problem "$bin is required but missing"
+    else
+      caution "$bin not found (run install.sh)"
+    fi
   done
-  for bin in tmux nvim fzf rg shellcheck gh copilot; do
-    if command -v "$bin" >/dev/null 2>&1; then pass "$bin"; else caution "$bin not found"; fi
-  done
-  if command -v bat >/dev/null 2>&1 || command -v batcat >/dev/null 2>&1; then pass bat; else caution "bat not found"; fi
 }
 
 # True when the file a symlink points to sits in a git clone and has uncommitted edits.

@@ -83,6 +83,11 @@ use_helpers(){
   source "$ROOT/helpers.sh"
 }
 
+use_installer(){
+  # shellcheck source=/dev/null
+  source "$ROOT/install.sh"
+}
+
 # new_repo <dir>: a git repo with a copy of the scanner and hooks, one commit.
 new_repo(){
   fresh_dir "$1"
@@ -693,15 +698,107 @@ t_setup_secures_netrc_on_every_platform(){
   done
 }
 
-t_apt_setup_installs_gh_and_only_warns_when_it_is_unavailable(){
-  use_home apt-gh
+t_apt_setup_installs_only_missing_tools_and_retries_one_at_a_time(){
+  use_home apt-missing
   use_helpers "$ROOT"
+  local out
   mkdir -p "$WORK/apt-bin"
   cp "$WORK/stubs/sudo" "$WORK/stubs/apt-get" "$WORK/apt-bin/"
+  printf '#!/bin/sh\nexit 0\n' > "$WORK/apt-bin/jq"
+  chmod +x "$WORK/apt-bin/jq"
   : > "$STUB_LOG"
-  PATH="$WORK/apt-bin" apt_setup >/dev/null
-  assert_file_has "$STUB_LOG" "apt-get install -y gh"
-  STUB_APT_FAIL="install -y gh" PATH="$WORK/apt-bin" apt_setup >/dev/null
+  (PATH="$WORK/apt-bin" apt_setup >/dev/null)
+  assert_file_has "$STUB_LOG" "apt-get install -y git curl zsh gh tmux neovim"
+  assert_file_lacks "$STUB_LOG" " jq"
+  : > "$STUB_LOG"
+  out="$(STUB_APT_FAIL=" gh" PATH="$WORK/apt-bin" apt_setup 2>&1)"
+  assert_file_has "$STUB_LOG" "apt-get install -y tmux"
+  assert_contains "$out" "Could not install gh from apt"
+  assert_contains "$out" "install it from https://cli.github.com"
+  assert_eq "$(grep -c 'apt-get update' "$STUB_LOG")" 1
+}
+
+t_preflight_installs_missing_tools_on_linux_and_points_macos_to_xcode(){
+  use_home preflight
+  local bin="$WORK/preflight-bin" out rc
+  fresh_dir "$bin"
+  ln -s "$(command -v git)" "$bin/git"
+  printf '#!/bin/sh\necho Linux\n' > "$bin/uname"
+  cat > "$bin/sudo" <<'EOF'
+#!/bin/sh
+[ "$1" = -v ] && exit 0
+exec "$@"
+EOF
+  cat > "$bin/apt-get" <<'EOF'
+#!/bin/sh
+echo "apt-get $*" >> "$STUB_LOG"
+[ -z "${STUB_APT_FAIL:-}" ] || exit 1
+if [ "$*" = "install -y curl" ]; then
+  printf '#!/bin/sh\n' > "${0%/*}/curl"
+  /bin/chmod +x "${0%/*}/curl"
+fi
+exit 0
+EOF
+  chmod +x "$bin/uname" "$bin/sudo" "$bin/apt-get"
+
+  : > "$STUB_LOG"
+  out="$( (use_installer; PATH="$bin" preflight; PATH="$bin" apt_setup) 2>&1 )"
+  assert_contains "$out" "Preflight OK"
+  assert_file_has "$STUB_LOG" "apt-get install -y curl"
+  assert_eq "$(grep -c 'apt-get update' "$STUB_LOG")" 1
+
+  rm -f "$bin/curl"
+  : > "$STUB_LOG"
+  rc=0
+  out="$( (use_installer; STUB_APT_FAIL=1 PATH="$bin" preflight) 2>&1 )" || rc=$?
+  assert_eq "$rc" 1
+  assert_contains "$out" "Missing required tool: curl"
+  assert_lacks "$out" "xcode-select"
+  assert_eq "$(grep -c 'apt-get install -y curl' "$STUB_LOG")" 1
+
+  printf '#!/bin/sh\necho Darwin\n' > "$bin/uname"
+  rm -f "$bin/git"
+  : > "$STUB_LOG"
+  rc=0
+  out="$( (use_installer; PATH="$bin" preflight) 2>&1 )" || rc=$?
+  assert_eq "$rc" 1
+  assert_contains "$out" "xcode-select --install"
+  assert_empty "$(cat "$STUB_LOG")"
+}
+
+t_apt_install_reports_missing_sudo_access_without_running_apt(){
+  use_home no-sudo
+  use_helpers "$ROOT"
+  local bin="$WORK/no-sudo-bin" out
+  fresh_dir "$bin"
+  cp "$WORK/stubs/apt-get" "$bin/"
+  cat > "$bin/sudo" <<'EOF'
+#!/bin/sh
+echo "sudo $*" >> "$STUB_LOG"
+exit 1
+EOF
+  chmod +x "$bin/sudo"
+  : > "$STUB_LOG"
+  out="$( (PATH="$bin" apt_install curl; PATH="$bin" apt_install jq) 2>&1 )"
+  assert_contains "$out" "Installing curl needs root or sudo access"
+  assert_contains "$out" "Installing jq needs root or sudo access"
+  assert_eq "$(cat "$STUB_LOG")" "sudo -v"
+  rm "$bin/sudo"
+  out="$(PATH="$bin" apt_install curl 2>&1)"
+  assert_contains "$out" "needs root or sudo access"
+  assert_eq "$(cat "$STUB_LOG")" "sudo -v"
+}
+
+t_macos_setup_runs_brew_bundle_only_when_something_is_missing(){
+  use_home brew-check
+  use_helpers "$ROOT"
+  : > "$STUB_LOG"
+  PATH="$WORK/stubs:$PATH" macos_setup >/dev/null
+  assert_file_has "$STUB_LOG" "brew bundle check --no-upgrade --file=$ROOT/Brewfile"
+  assert_file_lacks "$STUB_LOG" "brew bundle --no-upgrade"
+  : > "$STUB_LOG"
+  STUB_BREW_FAIL="bundle check" PATH="$WORK/stubs:$PATH" macos_setup >/dev/null
+  assert_file_has "$STUB_LOG" "brew bundle --no-upgrade --file=$ROOT/Brewfile"
 }
 
 # ------------- Local wrappers -------------
@@ -1153,7 +1250,7 @@ t_install_end_to_end_and_second_run_changes_nothing(){
   assert_eq "$(git -C "$clone" config --local --get core.hooksPath)" .githooks
   assert_eq "$(git config --get user.email)" "$(git config --file "$clone/.gitconfig" --get user.email)"
   if [[ "$(uname -s)" == Darwin ]]; then
-    assert_file_has "$STUB_LOG" "brew bundle --no-upgrade --file=$clone/Brewfile"
+    assert_file_has "$STUB_LOG" "brew bundle check --no-upgrade --file=$clone/Brewfile"
   fi
   local first second
   first="$(tree_state)"
@@ -1378,7 +1475,10 @@ main(){
   run "netrc secured before early returns, token not leaked" t_netrc_is_secured_before_any_early_return_and_never_leaks_the_token
   run "goproxy netrc entry is not appended through a symlink" t_goproxy_netrc_is_not_appended_through_a_symlink
   run "setup secures .netrc on every platform" t_setup_secures_netrc_on_every_platform
-  run "apt setup installs gh, only warns when unavailable" t_apt_setup_installs_gh_and_only_warns_when_it_is_unavailable
+  run "apt setup installs only missing tools, retries one at a time" t_apt_setup_installs_only_missing_tools_and_retries_one_at_a_time
+  run "brew bundle runs only when something is missing" t_macos_setup_runs_brew_bundle_only_when_something_is_missing
+  run "preflight installs git/curl on Linux, points macOS to xcode" t_preflight_installs_missing_tools_on_linux_and_points_macos_to_xcode
+  run "apt install without sudo access errors once, runs no apt" t_apt_install_reports_missing_sudo_access_without_running_apt
   printf '\nLocal wrappers\n'
   run "zsh wrapper keeps tool appends, follows a moved clone" t_zsh_wrapper_survives_tool_appends_and_a_moved_clone
   run "a block is not repointed to a second live clone" t_wrapper_is_not_repointed_to_a_second_live_clone

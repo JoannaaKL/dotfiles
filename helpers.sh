@@ -354,14 +354,99 @@ ensure_goproxy_netrc(){
   log "goproxy netrc entry configured"
 }
 
+# ------------- Dependencies -------------
+# shellcheck disable=SC2034  # Read by install.sh and doctor.sh, which source this file.
+DEPENDENCIES=(
+  "git:git:required"
+  "curl:curl:required"
+  "zsh:zsh:required"
+  "jq:jq:required"
+  "gh:gh:optional"
+  "tmux:tmux:optional"
+  "nvim:neovim:optional"
+  "fzf:fzf:optional"
+  "bat:bat:optional"
+  "rg:ripgrep:optional"
+  "shellcheck:shellcheck:optional"
+  "unzip:unzip:optional"
+)
+
+has_command(){
+  command -v "$1" >/dev/null 2>&1 && return 0
+  [[ "$1" == bat ]] && command -v batcat >/dev/null 2>&1
+}
+
+missing_apt_packages(){
+  local entry cmd pkg
+  for entry in "${DEPENDENCIES[@]}"; do
+    IFS=: read -r cmd pkg _ <<< "$entry"
+    has_command "$cmd" || printf '%s\n' "$pkg"
+  done
+}
+
+ROOT_ACCESS=""
+has_root_access(){
+  if [[ -z "$ROOT_ACCESS" ]]; then
+    ROOT_ACCESS=no
+    if [[ "${EUID:-}" == 0 ]] || { command -v sudo >/dev/null 2>&1 && sudo -v; }; then
+      ROOT_ACCESS=yes
+    fi
+  fi
+  [[ "$ROOT_ACCESS" == yes ]]
+}
+
+as_root(){
+  if [[ "${EUID:-}" == 0 ]]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+APT_UPDATED=""
+apt_install(){
+  local pkg names
+  (( $# > 0 )) || return 0
+  names="$(IFS=' '; echo "$*")"
+  if ! command -v apt-get >/dev/null 2>&1; then
+    warn "apt-get not found; install $names yourself"
+    return 0
+  fi
+  log "Installing $names"
+  if ! has_root_access; then
+    err "Installing $names needs root or sudo access; install them yourself or re-run as a user with sudo"
+    return 0
+  fi
+  if [[ -z "$APT_UPDATED" ]]; then
+    as_root apt-get update -y || warn "apt-get update failed; trying the install anyway"
+    APT_UPDATED=1
+  fi
+  as_root apt-get install -y "$@" && return 0
+  if (( $# == 1 )); then
+    warn "Could not install $1 from apt; install it yourself"
+    return 0
+  fi
+  warn "apt-get install failed; retrying one package at a time"
+  for pkg in "$@"; do
+    as_root apt-get install -y "$pkg" || warn "Could not install $pkg from apt; install it yourself"
+  done
+}
+
 # ------------- Packages -------------
+brew_bundle(){
+  local file="$1" label="$2"
+  if brew bundle check --no-upgrade --file="$file" >/dev/null 2>&1; then
+    log "Everything in $file $ALREADY_INSTALLED_MSG"
+    return 0
+  fi
+  brew bundle --no-upgrade --file="$file" \
+    || warn "$label reported failures; re-run: brew bundle --no-upgrade --file='$file'"
+}
+
 macos_setup(){
   log "*** macOS setup ***"
   require_homebrew || return 1
-  # --no-upgrade keeps an install from bumping tools that are already present. A package that
-  # fails to install must not stop the links and wrappers, so it only warns.
-  brew bundle --no-upgrade --file="$SCRIPT_DIR/Brewfile" \
-    || warn "brew bundle reported failures; re-run: brew bundle --no-upgrade --file='$SCRIPT_DIR/Brewfile'"
+  brew_bundle "$SCRIPT_DIR/Brewfile" "brew bundle"
   command -v copilot >/dev/null 2>&1 || brew install --cask copilot-cli \
     || warn "Could not install the Copilot CLI cask; install it yourself"
   log "*** macOS setup done ***"
@@ -377,29 +462,16 @@ link_batcat(){
 
 apt_setup(){
   log "*** Linux (apt) setup ***"
-  command -v apt-get >/dev/null 2>&1 || { warn "apt-get not found; install tmux bat ripgrep neovim fzf jq shellcheck zsh unzip gh yourself"; return 0; }
-  local wanted=(tmux:tmux bat:bat rg:ripgrep nvim:neovim fzf:fzf jq:jq shellcheck:shellcheck zsh:zsh unzip:unzip)
-  local missing=() entry bin names
-  for entry in "${wanted[@]}"; do
-    bin="${entry%%:*}"
-    command -v "$bin" >/dev/null 2>&1 && continue
-    [[ "$bin" == bat ]] && command -v batcat >/dev/null 2>&1 && continue
-    missing+=("${entry#*:}")
-  done
+  local missing=() pkg
+  while IFS= read -r pkg; do
+    missing+=("$pkg")
+  done < <(missing_apt_packages)
   if (( ${#missing[@]} > 0 )); then
-    names="$(IFS=' '; echo "${missing[*]}")"
-    log "Installing $names"
-    # A package problem must not stop the links, wrappers and hooks, so it only warns.
-    sudo apt-get update -y || warn "apt-get update failed; trying the install anyway"
-    sudo apt-get install -y "${missing[@]}" || warn "apt-get install failed; install $names yourself"
+    apt_install "${missing[@]}"
   else
     log "Base packages $ALREADY_INSTALLED_MSG"
   fi
-  # The shared .gitconfig calls `gh auth git-credential`. gh is not in every apt release, so a
-  # failure only warns.
-  if ! command -v gh >/dev/null 2>&1; then
-    sudo apt-get install -y gh || warn "Could not install gh from apt; see https://cli.github.com (the git credential helper needs it)"
-  fi
+  has_command gh || warn "gh is missing; install it from https://cli.github.com (the shared .gitconfig uses it as the git credential helper)"
   link_batcat
   log "*** Linux setup done ***"
 }
@@ -498,8 +570,7 @@ install_overlay_packages(){
   [[ -f "$overlay/Brewfile" ]] || return 0
   section "Installing packages from the private overlay"
   require_homebrew || return 0
-  brew bundle --no-upgrade --file="$overlay/Brewfile" \
-    || warn "The overlay Brewfile reported failures; re-run: brew bundle --no-upgrade --file='$overlay/Brewfile'"
+  brew_bundle "$overlay/Brewfile" "The overlay Brewfile"
 }
 
 # ------------- Git hooks -------------
