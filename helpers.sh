@@ -471,6 +471,7 @@ apt_setup(){
   else
     log "Base packages $ALREADY_INSTALLED_MSG"
   fi
+  has_command gh || warn "gh is missing; install it from https://cli.github.com (the shared .gitconfig uses it as the git credential helper)"
   link_batcat
   log "*** Linux setup done ***"
 }
