@@ -148,8 +148,6 @@ install_spaceship(){
   log "Spaceship theme ready"
 }
 
-# git and curl are needed before anything else. On Linux the missing ones are installed with
-# apt first; on macOS they come with the system and the Xcode Command Line Tools.
 preflight(){
   section "Preflight checks"
   local c
