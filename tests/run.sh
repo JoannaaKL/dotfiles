@@ -746,11 +746,13 @@ EOF
   assert_eq "$(grep -c 'apt-get update' "$STUB_LOG")" 1
 
   rm -f "$bin/curl"
+  : > "$STUB_LOG"
   rc=0
   out="$( (use_installer; STUB_APT_FAIL=1 PATH="$bin" preflight) 2>&1 )" || rc=$?
   assert_eq "$rc" 1
   assert_contains "$out" "Missing required tool: curl"
   assert_lacks "$out" "xcode-select"
+  assert_eq "$(grep -c 'apt-get install -y curl' "$STUB_LOG")" 1
 
   printf '#!/bin/sh\necho Darwin\n' > "$bin/uname"
   rm -f "$bin/git"
