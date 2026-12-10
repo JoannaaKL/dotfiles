@@ -714,6 +714,7 @@ t_apt_setup_installs_only_missing_tools_and_retries_one_at_a_time(){
   out="$(STUB_APT_FAIL=" gh" PATH="$WORK/apt-bin" apt_setup 2>&1)"
   assert_file_has "$STUB_LOG" "apt-get install -y tmux"
   assert_contains "$out" "Could not install gh from apt"
+  assert_contains "$out" "install it from https://cli.github.com"
   assert_eq "$(grep -c 'apt-get update' "$STUB_LOG")" 1
 }
 
