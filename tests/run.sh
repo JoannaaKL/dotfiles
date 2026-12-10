@@ -737,7 +737,7 @@ if [ "$*" = "install -y curl" ]; then
 fi
 exit 0
 EOF
-  chmod +x "$bin"/*
+  chmod +x "$bin/uname" "$bin/sudo" "$bin/apt-get"
 
   : > "$STUB_LOG"
   out="$( (use_installer; PATH="$bin" preflight; PATH="$bin" apt_setup) 2>&1 )"
