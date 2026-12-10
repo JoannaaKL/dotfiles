@@ -354,15 +354,103 @@ ensure_goproxy_netrc(){
   log "goproxy netrc entry configured"
 }
 
+# ------------- Dependencies -------------
+# "<command>:<apt package>:<required|optional>": the tools these dotfiles use. install.sh
+# installs the missing ones with apt on Linux and doctor.sh checks them everywhere; on macOS
+# the Brewfile installs them. An empty apt package means apt has none: it is reported, not
+# installed. Package names are fixed here and never come from the environment.
+# shellcheck disable=SC2034  # Read by install.sh and doctor.sh, which source this file.
+DEPENDENCIES=(
+  "git:git:required"
+  "curl:curl:required"
+  "zsh:zsh:required"
+  "jq:jq:required"
+  "gh:gh:optional"
+  "tmux:tmux:optional"
+  "nvim:neovim:optional"
+  "fzf:fzf:optional"
+  "bat:bat:optional"
+  "rg:ripgrep:optional"
+  "shellcheck:shellcheck:optional"
+  "unzip:unzip:optional"
+  "copilot::optional"
+)
+
+# has_command <command>: Debian and Ubuntu name the bat binary batcat.
+has_command(){
+  command -v "$1" >/dev/null 2>&1 && return 0
+  [[ "$1" == bat ]] && command -v batcat >/dev/null 2>&1
+}
+
+# missing_dependencies [required]: "<command>:<apt package>" for each missing tool, one per line;
+# only the required ones when asked.
+missing_dependencies(){
+  local scope="${1:-}" entry cmd pkg need
+  for entry in "${DEPENDENCIES[@]}"; do
+    IFS=: read -r cmd pkg need <<< "$entry"
+    if [[ -n "$scope" && "$need" != "$scope" ]]; then continue; fi
+    if has_command "$cmd"; then continue; fi
+    printf '%s:%s\n' "$cmd" "$pkg"
+  done
+}
+
+# as_root <command...>: run a command as root, directly or through sudo. Arguments are passed
+# as they are, never through a shell, so a package name cannot inject a command.
+as_root(){
+  if [[ "${EUID:-}" == 0 ]]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    err "sudo not found; cannot run as root: $*"
+    return 1
+  fi
+}
+
+# apt_install <package...>: install packages from the distribution's signed apt repositories.
+# The index is refreshed once per run. When the batch fails (gh, for one, is not in every
+# release), each package is retried alone so one unavailable package cannot block the rest.
+# Failures only warn: a package problem must not stop the links, wrappers and hooks.
+APT_UPDATED=""
+apt_install(){
+  local pkg names
+  (( $# > 0 )) || return 0
+  names="$(IFS=' '; echo "$*")"
+  if ! command -v apt-get >/dev/null 2>&1; then
+    warn "apt-get not found; install $names yourself"
+    return 0
+  fi
+  log "Installing $names"
+  if [[ -z "$APT_UPDATED" ]]; then
+    as_root apt-get update -y || warn "apt-get update failed; trying the install anyway"
+    APT_UPDATED=1
+  fi
+  as_root apt-get install -y "$@" && return 0
+  warn "apt-get install failed; retrying one package at a time"
+  for pkg in "$@"; do
+    as_root apt-get install -y "$pkg" || warn "Could not install $pkg from apt; install it yourself"
+  done
+}
+
 # ------------- Packages -------------
+# brew_bundle <Brewfile> <label>: install what the Brewfile lists, only when something is
+# missing. --no-upgrade keeps tools that are already present at their version. A failure only
+# warns, so a stale entry cannot stop the links and wrappers.
+brew_bundle(){
+  local file="$1" label="$2"
+  if brew bundle check --no-upgrade --file="$file" >/dev/null 2>&1; then
+    log "Everything in $file $ALREADY_INSTALLED_MSG"
+    return 0
+  fi
+  brew bundle --no-upgrade --file="$file" \
+    || warn "$label reported failures; re-run: brew bundle --no-upgrade --file='$file'"
+}
+
 macos_setup(){
   log "*** macOS setup ***"
   require_homebrew || return 1
-  # --no-upgrade keeps an install from bumping tools that are already present. A package that
-  # fails to install must not stop the links and wrappers, so it only warns.
-  brew bundle --no-upgrade --file="$SCRIPT_DIR/Brewfile" \
-    || warn "brew bundle reported failures; re-run: brew bundle --no-upgrade --file='$SCRIPT_DIR/Brewfile'"
-  command -v copilot >/dev/null 2>&1 || brew install --cask copilot-cli \
+  brew_bundle "$SCRIPT_DIR/Brewfile" "brew bundle"
+  has_command copilot || brew install --cask copilot-cli \
     || warn "Could not install the Copilot CLI cask; install it yourself"
   log "*** macOS setup done ***"
 }
@@ -377,28 +465,20 @@ link_batcat(){
 
 apt_setup(){
   log "*** Linux (apt) setup ***"
-  command -v apt-get >/dev/null 2>&1 || { warn "apt-get not found; install tmux bat ripgrep neovim fzf jq shellcheck zsh unzip gh yourself"; return 0; }
-  local wanted=(tmux:tmux bat:bat rg:ripgrep nvim:neovim fzf:fzf jq:jq shellcheck:shellcheck zsh:zsh unzip:unzip)
-  local missing=() entry bin names
-  for entry in "${wanted[@]}"; do
-    bin="${entry%%:*}"
-    command -v "$bin" >/dev/null 2>&1 && continue
-    [[ "$bin" == bat ]] && command -v batcat >/dev/null 2>&1 && continue
-    missing+=("${entry#*:}")
-  done
+  local missing=() entry cmd pkg
+  while IFS= read -r entry; do
+    cmd="${entry%%:*}"
+    pkg="${entry#*:}"
+    if [[ -n "$pkg" ]]; then
+      missing+=("$pkg")
+    else
+      warn "$cmd is not installed and apt has no package for it; install it yourself"
+    fi
+  done < <(missing_dependencies)
   if (( ${#missing[@]} > 0 )); then
-    names="$(IFS=' '; echo "${missing[*]}")"
-    log "Installing $names"
-    # A package problem must not stop the links, wrappers and hooks, so it only warns.
-    sudo apt-get update -y || warn "apt-get update failed; trying the install anyway"
-    sudo apt-get install -y "${missing[@]}" || warn "apt-get install failed; install $names yourself"
+    apt_install "${missing[@]}"
   else
     log "Base packages $ALREADY_INSTALLED_MSG"
-  fi
-  # The shared .gitconfig calls `gh auth git-credential`. gh is not in every apt release, so a
-  # failure only warns.
-  if ! command -v gh >/dev/null 2>&1; then
-    sudo apt-get install -y gh || warn "Could not install gh from apt; see https://cli.github.com (the git credential helper needs it)"
   fi
   link_batcat
   log "*** Linux setup done ***"
@@ -498,8 +578,7 @@ install_overlay_packages(){
   [[ -f "$overlay/Brewfile" ]] || return 0
   section "Installing packages from the private overlay"
   require_homebrew || return 0
-  brew bundle --no-upgrade --file="$overlay/Brewfile" \
-    || warn "The overlay Brewfile reported failures; re-run: brew bundle --no-upgrade --file='$overlay/Brewfile'"
+  brew_bundle "$overlay/Brewfile" "The overlay Brewfile"
 }
 
 # ------------- Git hooks -------------
