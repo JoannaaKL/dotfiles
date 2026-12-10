@@ -410,6 +410,10 @@ apt_install(){
     APT_UPDATED=1
   fi
   as_root apt-get install -y "$@" && return 0
+  if (( $# == 1 )); then
+    warn "Could not install $1 from apt; install it yourself"
+    return 0
+  fi
   warn "apt-get install failed; retrying one package at a time"
   for pkg in "$@"; do
     as_root apt-get install -y "$pkg" || warn "Could not install $pkg from apt; install it yourself"
