@@ -83,6 +83,11 @@ use_helpers(){
   source "$ROOT/helpers.sh"
 }
 
+use_installer(){
+  # shellcheck source=/dev/null
+  source "$ROOT/install.sh"
+}
+
 # new_repo <dir>: a git repo with a copy of the scanner and hooks, one commit.
 new_repo(){
   fresh_dir "$1"
@@ -710,6 +715,51 @@ t_apt_setup_installs_only_missing_tools_and_retries_one_at_a_time(){
   assert_file_has "$STUB_LOG" "apt-get install -y tmux"
   assert_contains "$out" "Could not install gh from apt"
   assert_eq "$(grep -c 'apt-get update' "$STUB_LOG")" 1
+}
+
+t_preflight_installs_missing_tools_on_linux_and_points_macos_to_xcode(){
+  use_home preflight
+  local bin="$WORK/preflight-bin" out rc
+  fresh_dir "$bin"
+  ln -s "$(command -v git)" "$bin/git"
+  printf '#!/bin/sh\necho Linux\n' > "$bin/uname"
+  cat > "$bin/sudo" <<'EOF'
+#!/bin/sh
+exec "$@"
+EOF
+  cat > "$bin/apt-get" <<'EOF'
+#!/bin/sh
+echo "apt-get $*" >> "$STUB_LOG"
+[ -z "${STUB_APT_FAIL:-}" ] || exit 1
+if [ "$*" = "install -y curl" ]; then
+  printf '#!/bin/sh\n' > "${0%/*}/curl"
+  /bin/chmod +x "${0%/*}/curl"
+fi
+exit 0
+EOF
+  chmod +x "$bin"/*
+
+  : > "$STUB_LOG"
+  out="$( (use_installer; PATH="$bin" preflight; PATH="$bin" apt_setup) 2>&1 )"
+  assert_contains "$out" "Preflight OK"
+  assert_file_has "$STUB_LOG" "apt-get install -y curl"
+  assert_eq "$(grep -c 'apt-get update' "$STUB_LOG")" 1
+
+  rm -f "$bin/curl"
+  rc=0
+  out="$( (use_installer; STUB_APT_FAIL=1 PATH="$bin" preflight) 2>&1 )" || rc=$?
+  assert_eq "$rc" 1
+  assert_contains "$out" "Missing required tool: curl"
+  assert_lacks "$out" "xcode-select"
+
+  printf '#!/bin/sh\necho Darwin\n' > "$bin/uname"
+  rm -f "$bin/git"
+  : > "$STUB_LOG"
+  rc=0
+  out="$( (use_installer; PATH="$bin" preflight) 2>&1 )" || rc=$?
+  assert_eq "$rc" 1
+  assert_contains "$out" "xcode-select --install"
+  assert_empty "$(cat "$STUB_LOG")"
 }
 
 t_macos_setup_runs_brew_bundle_only_when_something_is_missing(){
@@ -1400,6 +1450,7 @@ main(){
   run "setup secures .netrc on every platform" t_setup_secures_netrc_on_every_platform
   run "apt setup installs only missing tools, retries one at a time" t_apt_setup_installs_only_missing_tools_and_retries_one_at_a_time
   run "brew bundle runs only when something is missing" t_macos_setup_runs_brew_bundle_only_when_something_is_missing
+  run "preflight installs git/curl on Linux, points macOS to xcode" t_preflight_installs_missing_tools_on_linux_and_points_macos_to_xcode
   printf '\nLocal wrappers\n'
   run "zsh wrapper keeps tool appends, follows a moved clone" t_zsh_wrapper_survives_tool_appends_and_a_moved_clone
   run "a block is not repointed to a second live clone" t_wrapper_is_not_repointed_to_a_second_live_clone

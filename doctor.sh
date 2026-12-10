@@ -37,7 +37,7 @@ check_tools(){
     if has_command "$bin"; then
       pass "$bin"
     elif [[ "$need" == required ]]; then
-      problem "$bin is required but missing (run install.sh)"
+      problem "$bin is required but missing"
     else
       caution "$bin not found (run install.sh)"
     fi
