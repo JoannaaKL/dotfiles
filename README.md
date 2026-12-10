@@ -12,7 +12,8 @@ when replacement is needed.
 On macOS, install [Homebrew](https://brew.sh/) first. On Linux and Codespaces,
 the installer uses `apt-get` and installs `git` and `curl` if they are missing.
 It installs only the tools that are missing, from the Brewfile on macOS and
-from the list in `helpers.sh` on Linux, and never upgrades existing ones.
+from the list in `helpers.sh` on Linux. Tools already installed are not
+upgraded, but installing a missing one can update packages it depends on.
 
 ```bash
 git clone https://github.com/JoannaaKL/dotfiles.git ~/dotfiles
