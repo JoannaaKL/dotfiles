@@ -693,15 +693,37 @@ t_setup_secures_netrc_on_every_platform(){
   done
 }
 
-t_apt_setup_installs_gh_and_only_warns_when_it_is_unavailable(){
-  use_home apt-gh
+t_apt_setup_installs_only_missing_tools_and_retries_one_at_a_time(){
+  use_home apt-missing
   use_helpers "$ROOT"
+  local out
   mkdir -p "$WORK/apt-bin"
   cp "$WORK/stubs/sudo" "$WORK/stubs/apt-get" "$WORK/apt-bin/"
+  printf '#!/bin/sh\nexit 0\n' > "$WORK/apt-bin/jq"
+  chmod +x "$WORK/apt-bin/jq"
   : > "$STUB_LOG"
-  PATH="$WORK/apt-bin" apt_setup >/dev/null
-  assert_file_has "$STUB_LOG" "apt-get install -y gh"
-  STUB_APT_FAIL="install -y gh" PATH="$WORK/apt-bin" apt_setup >/dev/null
+  out="$(PATH="$WORK/apt-bin" apt_setup 2>&1)"
+  assert_file_has "$STUB_LOG" "apt-get install -y git curl zsh gh tmux neovim"
+  assert_file_lacks "$STUB_LOG" " jq"
+  assert_contains "$out" "copilot is not installed and apt has no package"
+  # gh is not in every apt release: the batch fails, and the other packages still go in alone.
+  : > "$STUB_LOG"
+  out="$(STUB_APT_FAIL=" gh" PATH="$WORK/apt-bin" apt_setup 2>&1)"
+  assert_file_has "$STUB_LOG" "apt-get install -y tmux"
+  assert_contains "$out" "Could not install gh from apt"
+  assert_eq "$(grep -c 'apt-get update' "$STUB_LOG")" 1
+}
+
+t_macos_setup_runs_brew_bundle_only_when_something_is_missing(){
+  use_home brew-check
+  use_helpers "$ROOT"
+  : > "$STUB_LOG"
+  PATH="$WORK/stubs:$PATH" macos_setup >/dev/null
+  assert_file_has "$STUB_LOG" "brew bundle check --no-upgrade --file=$ROOT/Brewfile"
+  assert_file_lacks "$STUB_LOG" "brew bundle --no-upgrade"
+  : > "$STUB_LOG"
+  STUB_BREW_FAIL="bundle check" PATH="$WORK/stubs:$PATH" macos_setup >/dev/null
+  assert_file_has "$STUB_LOG" "brew bundle --no-upgrade --file=$ROOT/Brewfile"
 }
 
 # ------------- Local wrappers -------------
@@ -1153,7 +1175,7 @@ t_install_end_to_end_and_second_run_changes_nothing(){
   assert_eq "$(git -C "$clone" config --local --get core.hooksPath)" .githooks
   assert_eq "$(git config --get user.email)" "$(git config --file "$clone/.gitconfig" --get user.email)"
   if [[ "$(uname -s)" == Darwin ]]; then
-    assert_file_has "$STUB_LOG" "brew bundle --no-upgrade --file=$clone/Brewfile"
+    assert_file_has "$STUB_LOG" "brew bundle check --no-upgrade --file=$clone/Brewfile"
   fi
   local first second
   first="$(tree_state)"
@@ -1378,7 +1400,8 @@ main(){
   run "netrc secured before early returns, token not leaked" t_netrc_is_secured_before_any_early_return_and_never_leaks_the_token
   run "goproxy netrc entry is not appended through a symlink" t_goproxy_netrc_is_not_appended_through_a_symlink
   run "setup secures .netrc on every platform" t_setup_secures_netrc_on_every_platform
-  run "apt setup installs gh, only warns when unavailable" t_apt_setup_installs_gh_and_only_warns_when_it_is_unavailable
+  run "apt setup installs only missing tools, retries one at a time" t_apt_setup_installs_only_missing_tools_and_retries_one_at_a_time
+  run "brew bundle runs only when something is missing" t_macos_setup_runs_brew_bundle_only_when_something_is_missing
   printf '\nLocal wrappers\n'
   run "zsh wrapper keeps tool appends, follows a moved clone" t_zsh_wrapper_survives_tool_appends_and_a_moved_clone
   run "a block is not repointed to a second live clone" t_wrapper_is_not_repointed_to_a_second_live_clone
