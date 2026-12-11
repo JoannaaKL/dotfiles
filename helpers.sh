@@ -35,10 +35,10 @@ is_macos(){ [[ "$(uname -s)" == Darwin ]]; }
 # Put an installed Homebrew on PATH. A fresh shell may not have it yet.
 init_homebrew(){
   command -v brew >/dev/null 2>&1 && return 0
-  local candidate
-  for candidate in /opt/homebrew/bin/brew /usr/local/bin/brew /home/linuxbrew/.linuxbrew/bin/brew; do
-    if [[ -x "$candidate" ]]; then
-      eval "$("$candidate" shellenv)"
+  local prefix
+  for prefix in /opt/homebrew /usr/local /home/linuxbrew/.linuxbrew; do
+    if [[ -f "$prefix/bin/brew" && -x "$prefix/bin/brew" ]]; then
+      export PATH="$prefix/bin:$prefix/sbin:$PATH"
       return 0
     fi
   done
@@ -47,9 +47,7 @@ init_homebrew(){
 
 require_homebrew(){
   init_homebrew && return 0
-  err "Homebrew is required. Install it from https://brew.sh, then re-run:"
-  # shellcheck disable=SC2016  # Printed for the user to run, not expanded here.
-  err '  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
+  err "Homebrew is required but brew was not found. See https://brew.sh for installation and PATH setup."
   return 1
 }
 

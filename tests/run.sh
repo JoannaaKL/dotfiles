@@ -17,7 +17,7 @@ export GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.test
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.test
 export STUB_LOG="$WORK/stub.log"
-unset CODESPACES DOTFILES_PRIVATE DOTFILES_FORCE GOPROXY_NETRC_HOST GITHUB_TOKEN SCAN_SECRETS_DENYLIST ZSH STUB_BREW_FAIL STUB_APT_FAIL
+unset CODESPACES DOTFILES_PRIVATE DOTFILES_FORCE GOPROXY_NETRC_HOST GITHUB_TOKEN SCAN_SECRETS_DENYLIST ZSH STUB_BREW_FAIL STUB_APT_FAIL STUB_HOMEBREW_FAIL
 # Ambient git settings (and the repo a calling hook points at) must not reach the fixtures.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_GLOBAL
 mkdir -p "$HOME" "$WORK/stubs"
@@ -1237,6 +1237,88 @@ prepare_install_home(){ # prepare_install_home <name>: a HOME with Oh My Zsh and
   export PATH="$WORK/stubs:$PATH" CODESPACES=true
 }
 
+prepare_brew_bootstrap(){
+  prepare_install_home "$1"
+  local clone="$HOME/dotfiles" bin="$HOME/bootstrap-bin"
+  copy_repo "$clone"
+  export STUB_BREW_PREFIX="$HOME/brew-prefixes/opt/homebrew" STUB_BREW="$WORK/stubs/brew"
+  export TMPDIR="$HOME/tmp"
+  mkdir -p "$bin" "$TMPDIR"
+  # Relocate the standard prefixes so discovery cannot pick up the runner's brew.
+  # shellcheck disable=SC2016  # $HOME is expanded by the fixture installer.
+  sed -E 's@(/opt/homebrew|/usr/local|/home/linuxbrew/\.linuxbrew)(/bin/brew)?@"$HOME/brew-prefixes\1\2"@g' \
+    "$ROOT/helpers.sh" > "$clone/helpers.sh"
+  printf '#!/bin/sh\necho Darwin\n' > "$bin/uname"
+  ln -s "$WORK/stubs/nvim" "$bin/nvim"
+  cat > "$bin/curl" <<'EOF'
+#!/bin/sh
+set -eu
+prev=
+for arg do
+  if [ "$prev" = -o ]; then output="$arg"; fi
+  prev="$arg"
+done
+[ "$prev" = 'https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh' ] || exit 2
+echo 'download Homebrew' >> "$STUB_LOG"
+cat > "$output" <<'INSTALLER'
+#!/bin/bash
+set -eu
+echo 'install Homebrew' >> "$STUB_LOG"
+case "${STUB_HOMEBREW_FAIL:-}" in
+  install) exit 10 ;;
+  missing) exit 0 ;;
+esac
+mkdir -p "$STUB_BREW_PREFIX/bin"
+cp "$STUB_BREW" "$STUB_BREW_PREFIX/bin/brew"
+INSTALLER
+[ "${STUB_HOMEBREW_FAIL:-}" != download ]
+EOF
+  chmod +x "$bin/uname" "$bin/curl"
+  export PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  assert_status 1 command -v brew
+  : > "$STUB_LOG"
+}
+
+t_install_bootstraps_homebrew_and_reuses_it_on_rerun(){
+  prepare_brew_bootstrap brew-bootstrap
+  local clone="$HOME/dotfiles" out
+  out="$(STUB_BREW_FAIL='bundle check' "$clone/install.sh" 2>&1)" || { printf '%s\n' "$out"; return 1; }
+  assert_contains "$out" "Bootstrap complete"
+  assert_eq "$(grep -cxF 'download Homebrew' "$STUB_LOG")" 1
+  assert_eq "$(grep -cxF 'install Homebrew' "$STUB_LOG")" 1
+  assert_file_has "$STUB_LOG" "brew bundle --no-upgrade --file=$clone/Brewfile"
+  assert_symlink "$HOME/.tmux.conf"
+  assert_empty "$(find "$TMPDIR" -mindepth 1)"
+
+  : > "$STUB_LOG"
+  out="$("$clone/install.sh" 2>&1)"
+  assert_contains "$out" "Bootstrap complete"
+  assert_file_lacks "$STUB_LOG" "download Homebrew"
+  assert_file_has "$STUB_LOG" "brew bundle check --no-upgrade --file=$clone/Brewfile"
+}
+
+t_install_stops_when_homebrew_bootstrap_fails(){
+  prepare_brew_bootstrap brew-bootstrap-fail
+  local failure out rc
+  for failure in download install missing; do
+    : > "$STUB_LOG"
+    rc=0
+    out="$(STUB_HOMEBREW_FAIL="$failure" "$HOME/dotfiles/install.sh" 2>&1)" || rc=$?
+    assert_eq "$rc" 1
+    case "$failure" in
+      download)
+        assert_contains "$out" "Could not download the Homebrew installer"
+        assert_file_lacks "$STUB_LOG" "install Homebrew"
+        ;;
+      install) assert_contains "$out" "Homebrew installation failed" ;;
+      missing) assert_contains "$out" "brew was not found" ;;
+    esac
+    assert_file_lacks "$STUB_LOG" "brew bundle"
+    assert_missing "$HOME/.tmux.conf"
+    assert_empty "$(find "$TMPDIR" -mindepth 1)"
+  done
+}
+
 t_install_end_to_end_and_second_run_changes_nothing(){
   prepare_install_home e2e
   local clone="$HOME/dotfiles"
@@ -1504,6 +1586,8 @@ main(){
   run "doctor reports permissions, identity files, tool-written links" t_doctor_reports_loose_permissions_bad_identity_files_and_tool_written_links
   run "doctor tells another live clone from a gone one" t_doctor_tells_another_live_clone_from_a_gone_one
   printf '\nInstaller\n'
+  run "macOS bootstraps missing Homebrew and reuses it on rerun" t_install_bootstraps_homebrew_and_reuses_it_on_rerun
+  run "Homebrew bootstrap failures stop the install" t_install_stops_when_homebrew_bootstrap_fails
   run "end to end, second run changes nothing" t_install_end_to_end_and_second_run_changes_nothing
   run "clean legacy symlinks are migrated" t_install_migrates_clean_legacy_symlinks
   run "dirty legacy symlink is left alone" t_install_leaves_a_dirty_legacy_symlink_alone
