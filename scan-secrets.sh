@@ -28,7 +28,7 @@ git(){ command git -c color.ui=never -c color.grep=never -c grep.column=false -c
 ALLOW_MARKER="scan-secrets:allow"
 FINDINGS=0
 SEEN=$'\n'
-PATH_MODE=0
+PATH_FILE=""
 
 # label@@extended regex. A label starting with "i:" matches case-insensitively.
 read -r -d '' SECRET_RULES <<'EOF' || true
@@ -74,6 +74,9 @@ report(){
   FINDINGS=$((FINDINGS + 1))
 }
 
+# hit_content <hit> <cut fields>: the matched text, without the location fields.
+hit_content(){ printf '%s' "$1" | cut -d: -f"$(( ${2##*[,-]} + 1 ))-"; }
+
 # hit_location <hit> <cut fields>: "file:line", or "<short sha> file:line" for a commit.
 hit_location(){
   local location
@@ -82,9 +85,9 @@ hit_location(){
   printf '%s' "$location"
 }
 
-# search <grep args...>: git grep, or grep -H for --path. Both print "file:line:text" with -n.
+# search <grep args...>: git grep, or grep on PATH_FILE (--path), whose name is kept out of the output.
 search(){
-  if (( PATH_MODE )); then grep -H "$@"; else git grep "$@"; fi
+  if [[ -n "$PATH_FILE" ]]; then grep "$@" -- "$PATH_FILE"; else git grep "$@"; fi
 }
 
 # scan_rule <label> <regex> <cut fields> [search args...]: status 1 is no match, above 1 an error.
@@ -100,8 +103,8 @@ scan_rule(){
     *) fail_scan "search failed for rule '$label' (invalid pattern, unreadable file or git error)" ;;
   esac
   while IFS= read -r hit; do
-    if [[ "$hit" == *"$ALLOW_MARKER"* ]]; then continue; fi
-    report "$(hit_location "$hit" "$fields")" "$label"
+    if [[ "$(hit_content "$hit" "$fields")" == *"$ALLOW_MARKER"* ]]; then continue; fi
+    report "${PATH_FILE:+$PATH_FILE:}$(hit_location "$hit" "$fields")" "$label"
   done <<< "$out"
 }
 
@@ -116,8 +119,8 @@ scan_netrc_split(){
     *) fail_scan "git grep failed for rule 'netrc-password' (invalid pattern or git error)" ;;
   esac
   while IFS= read -r hit; do
-    if [[ "$hit" == *"$ALLOW_MARKER"* ]]; then continue; fi
-    content="$(printf '%s' "$hit" | cut -d: -f"$(( ${fields##*[,-]} + 1 ))-")"
+    content="$(hit_content "$hit" "$fields")"
+    if [[ "$content" == *"$ALLOW_MARKER"* ]]; then continue; fi
     if grep -qE -e "$NETRC_PASSWORD" <<< "$content"; then
       report "$(hit_location "$hit" "$fields")" netrc-password
     fi
@@ -233,12 +236,13 @@ scan_netrc_split_file(){
 
 scan_paths(){
   local file
-  PATH_MODE=1
   for file in "$@"; do
     [[ -f "$file" ]] || continue
-    apply_rules "$SECRET_RULES" 1,2 -- "$file"
+    PATH_FILE="$file"
+    apply_rules "$SECRET_RULES" 1
     scan_netrc_split_file "$file"
   done
+  PATH_FILE=""
 }
 
 main(){

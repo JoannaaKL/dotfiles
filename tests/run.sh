@@ -345,6 +345,10 @@ t_scan_path_mode_uses_credential_rules_only(){
   printf 'export PATH=/Users/%s/bin\n' someone > private.txt
   assert_status 1 "$ROOT/scan-secrets.sh" --path secret.txt
   assert_status 0 "$ROOT/scan-secrets.sh" --path private.txt
+  mkdir "x:scan-secrets:allow"
+  cp secret.txt "x:scan-secrets:allow/secret.txt"
+  assert_status 1 "$ROOT/scan-secrets.sh" --path "x:scan-secrets:allow/secret.txt"
+  assert_contains "$("$ROOT/scan-secrets.sh" --path "x:scan-secrets:allow/secret.txt" 2>&1)" "x:scan-secrets:allow/secret.txt:1 [github-token]"
 }
 
 t_scan_covers_jwt_bearer_and_azure_ids(){
