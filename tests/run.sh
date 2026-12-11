@@ -1706,6 +1706,22 @@ t_install_themes_rerun_finishes_an_interrupted_default_profile_setup(){
   assert_missing "$pending"
 }
 
+t_nerd_font_check_requires_a_font_file(){
+  use_home fonts
+  use_helpers "$ROOT"
+  local bin="$WORK/fonts-bin" fonts="$HOME/.local/share/fonts"
+  fresh_dir "$bin"
+  printf '#!/bin/sh\necho Linux\n' > "$bin/uname"
+  chmod +x "$bin/uname"
+  mkdir -p "$fonts/MesloNerdFont"
+  : > "$fonts/MesloNerdFont.zip"
+  ln -s "$WORK/gone.ttf" "$fonts/MesloLGSNerdFont-Bold.ttf"
+  assert_status 1 env PATH="$bin:$PATH" bash -c 'source "$1"; has_nerd_font' _ "$ROOT/helpers.sh"
+  : > "$WORK/MesloLGSNerdFont-Regular.ttf"
+  ln -s "$WORK/MesloLGSNerdFont-Regular.ttf" "$fonts/MesloLGSNerdFont-Regular.ttf"
+  assert_status 0 env PATH="$bin:$PATH" bash -c 'source "$1"; has_nerd_font' _ "$ROOT/helpers.sh"
+}
+
 t_install_neovim_missing_is_a_warning_not_an_abort(){
   use_home no-nvim
   use_helpers "$ROOT"
@@ -1818,6 +1834,7 @@ main(){
   run "theme installer customizes the download, waits for the import, imports once" t_install_themes_customizes_the_download_waits_for_the_import_and_imports_once
   run "theme installer refuses a download that fails the pinned checksum" t_install_themes_refuses_a_download_that_does_not_match_the_pinned_checksum
   run "theme installer rerun finishes an interrupted default profile setup" t_install_themes_rerun_finishes_an_interrupted_default_profile_setup
+  run "font check needs an actual font file" t_nerd_font_check_requires_a_font_file
   run "missing Neovim is a warning, not an abort" t_install_neovim_missing_is_a_warning_not_an_abort
   run "a symlinked Neovim config is left alone" t_install_neovim_leaves_a_symlinked_config_alone
   printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"

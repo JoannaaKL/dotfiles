@@ -102,7 +102,7 @@ has_nerd_font(){
   local dir dirs=("$HOME/.local/share/fonts")
   if is_macos; then dirs=("$HOME/Library/Fonts" /Library/Fonts); fi
   for dir in "${dirs[@]}"; do
-    if [[ -n "$(find "$dir" -iname '*Meslo*Nerd*Font*' -print -quit 2>/dev/null)" ]]; then return 0; fi
+    if [[ -n "$(find -L "$dir" -type f -iname '*Meslo*Nerd*Font*.[ot]tf' -print -quit 2>/dev/null)" ]]; then return 0; fi
   done
   return 1
 }
