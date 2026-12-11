@@ -19,16 +19,18 @@
 
 set -euo pipefail
 IFS=$'\n\t'
-# Byte-wise matching: binary or invalid UTF-8 content must not break cut or grep.
+# Byte-wise matching, so binary or invalid UTF-8 content cannot break cut or grep.
 export LC_ALL=C
 
-# The user's git settings (color.ui=always, grep.column, log.showRoot=false, ...) must not change
-# the output this script parses, so every git call below gets plain-output overrides.
+# The user's git settings must not change the output parsed below.
 git(){ command git -c color.ui=never -c color.grep=never -c grep.column=false -c log.showRoot=true "$@"; }
 
 ALLOW_MARKER="scan-secrets:allow"
 FINDINGS=0
 SEEN=$'\n'
+MODE=""
+PATH_FILE=""
+NAMES=""
 
 # label@@extended regex. A label starting with "i:" matches case-insensitively.
 read -r -d '' SECRET_RULES <<'EOF' || true
@@ -50,24 +52,22 @@ url-credentials@@://[^/@[:space:]:$<>{}%]*:[^/@[:space:]$<>{}%"'][^/@[:space:]$<
 i:azure-id-assignment@@(tenant|subscription|client)[_-]?id["']?[[:space:]]*[:=][[:space:]]*["']?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}
 EOF
 
-# Machine-specific content that is wrong in tracked dotfiles. Not applied to --history
-# (old commits legitimately contain it) or --path (private files do too).
+# Machine-specific content that is wrong in tracked files; not applied to --history or --path.
 read -r -d '' HYGIENE_RULES <<'EOF' || true
 hardcoded-home-path@@/Users/[A-Za-z0-9._-]+/
 EOF
 
-# A netrc entry may put machine, login and password on separate lines, which no single-line
-# rule above can see. A file that has all three tokens is reported at each password token;
-# values containing placeholder characters (<token>, $VAR, %s, {{ }}) are not.
+# A netrc entry split across lines: a file with all three tokens is reported at each password
+# token whose value is not a placeholder (<token>, $VAR, %s, {{ }}).
 NETRC_MACHINE='(^|[[:space:]])machine[[:space:]]+[^[:space:]]+'
 NETRC_LOGIN='(^|[[:space:]])login[[:space:]]+[^[:space:]]+'
 NETRC_PASSWORD="(^|[[:space:]])password[[:space:]]+[^<>\$%{}[:space:]\"'\`]+"
 
+# Standalone on purpose: the hooks and tests copy this file alone.
 usage(){ awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "${BASH_SOURCE[0]}"; }
 
 fail_scan(){ printf 'scan-secrets: %s\n' "$*" >&2; exit 2; }
 
-# report <location> <label>: print a finding once per location and rule.
 report(){
   local key="$1 [$2]"
   if [[ "$SEEN" == *$'\n'"$key"$'\n'* ]]; then return 0; fi
@@ -76,62 +76,73 @@ report(){
   FINDINGS=$((FINDINGS + 1))
 }
 
-# hit_location <git grep hit> <cut fields>: "file:line", or "<short sha> file:line" for a commit.
-hit_location(){
-  local location
-  location="$(printf '%s' "$1" | cut -d: -f"$2")"
-  if [[ "$2" == 1-3 ]]; then location="${location:0:8} ${location#*:}"; fi
-  printf '%s' "$location"
+# report_lines <location> <label> <command...>: the command prints "line:text" with no file name,
+# so a name containing ':' or the allow marker never mixes with the text. Status 1 is no match.
+# Binary files are searched as text (-a) so a credential cannot hide in one; tr drops NUL bytes.
+report_lines(){
+  local location="$1" label="$2" out hit rc=0
+  shift 2
+  out="$("$@" 2>/dev/null | tr -d '\0')" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) return 0 ;;
+    *) fail_scan "search failed for rule '$label' (invalid pattern, unreadable file or git error)" ;;
+  esac
+  while IFS= read -r hit; do
+    if [[ "${hit#*:}" == *"$ALLOW_MARKER"* ]]; then continue; fi
+    report "$location:${hit%%:*}" "$label"
+  done <<< "$out"
 }
 
-# scan_rule <label> <regex> <cut fields> [git grep args...]: report file:line for every
-# match that lacks the allow marker. git grep status 1 means no match; above 1 is an error.
-# Binary files are searched as text (-a) so a credential cannot hide in one; tr drops the NUL
-# bytes that bash would otherwise warn about, and only the location is ever printed.
-scan_rule(){
-  local label="$1" regex="$2" fields="$3" flags="-naE" out hit rc=0
+# report_files <label> <line flags> <line regex> <git grep args...>: git grep -lz names the
+# matching files ("<rev>:<path>" in history), then each file's lines are searched on their own.
+report_files(){
+  local label="$1" flags="$2" regex="$3" name scope location rc=0
   shift 3
-  case "$label" in i:*) flags="-naEi"; label="${label#i:}" ;; esac
-  out="$(git grep "$flags" -e "$regex" "$@" 2>/dev/null | tr -d '\0')" || rc=$?
+  git grep -lz "$@" > "$NAMES" 2>/dev/null || rc=$?
   case "$rc" in
     0) ;;
     1) return 0 ;;
     *) fail_scan "git grep failed for rule '$label' (invalid pattern or git error)" ;;
   esac
-  while IFS= read -r hit; do
-    if [[ "$hit" == *"$ALLOW_MARKER"* ]]; then continue; fi
-    report "$(hit_location "$hit" "$fields")" "$label"
-  done <<< "$out"
+  while IFS= read -r -d '' name; do
+    case "$MODE" in
+      history) scope="${name%%:*}"; name="${name#*:}"; location="${scope:0:8} $name" ;;
+      staged)  scope=--cached; location="$name" ;;
+      *)       scope=""; location="$name" ;;
+    esac
+    report_lines "$location" "$label" git grep -hn "$flags" -e "$regex" ${scope:+"$scope"} -- ":(literal)$name"
+  done < "$NAMES"
 }
 
-# scan_netrc_split <cut fields> [git grep args...]: --all-match keeps only files that have a
-# machine, a login and a password token, and prints every such line, so only the password
-# lines are reported.
-scan_netrc_split(){
-  local fields="$1" out hit content rc=0
-  shift
-  out="$(git grep -naE --all-match -e "$NETRC_MACHINE" -e "$NETRC_LOGIN" -e "$NETRC_PASSWORD" "$@" 2>/dev/null | tr -d '\0')" || rc=$?
-  case "$rc" in
-    0) ;;
-    1) return 0 ;;
-    *) fail_scan "git grep failed for rule 'netrc-password' (invalid pattern or git error)" ;;
-  esac
-  while IFS= read -r hit; do
-    if [[ "$hit" == *"$ALLOW_MARKER"* ]]; then continue; fi
-    content="$(printf '%s' "$hit" | cut -d: -f"$(( ${fields##*[,-]} + 1 ))-")"
-    if grep -qE -e "$NETRC_PASSWORD" <<< "$content"; then
-      report "$(hit_location "$hit" "$fields")" netrc-password
-    fi
-  done <<< "$out"
-}
-
-# apply_rules <rules> <cut fields> [git grep args...]
-apply_rules(){
-  local rules="$1" fields="$2" line
+# scan_rule <label> <regex> [git grep args...]
+scan_rule(){
+  local label="$1" regex="$2" flags="-aE"
   shift 2
+  case "$label" in i:*) flags="-aEi"; label="${label#i:}" ;; esac
+  if [[ "$MODE" == path ]]; then
+    report_lines "$PATH_FILE" "$label" grep -n "$flags" -e "$regex" -- "$PATH_FILE"
+  else
+    report_files "$label" "$flags" "$regex" "$flags" -e "$regex" "$@"
+  fi
+}
+
+# scan_netrc_split [git grep args...]: only files with all three tokens.
+scan_netrc_split(){
+  if [[ "$MODE" != path ]]; then
+    report_files netrc-password -aE "$NETRC_PASSWORD" -aE --all-match -e "$NETRC_MACHINE" -e "$NETRC_LOGIN" -e "$NETRC_PASSWORD" "$@"
+  elif file_matches "$NETRC_MACHINE" "$PATH_FILE" && file_matches "$NETRC_LOGIN" "$PATH_FILE"; then
+    report_lines "$PATH_FILE" netrc-password grep -naE -e "$NETRC_PASSWORD" -- "$PATH_FILE"
+  fi
+}
+
+# apply_rules <rules> [git grep args...]
+apply_rules(){
+  local rules="$1" line
+  shift
   while IFS= read -r line; do
     if [[ -z "$line" ]]; then continue; fi
-    scan_rule "${line%%@@*}" "${line#*@@}" "$fields" "$@"
+    scan_rule "${line%%@@*}" "${line#*@@}" "$@"
   done <<< "$rules"
 }
 
@@ -154,7 +165,7 @@ is_forbidden_path(){
   return 1
 }
 
-# check_paths: read NUL-separated paths on stdin and report files that should never be committed.
+# check_paths: NUL-separated paths on stdin.
 check_paths(){
   local path
   while IFS= read -r -d '' path; do
@@ -162,8 +173,7 @@ check_paths(){
   done
 }
 
-# check_paths_from <command...>: the command prints NUL-separated paths. A failing command
-# fails the scan; a process substitution would swallow its exit status and pass.
+# check_paths_from <command...>: not a process substitution, which would hide a failing command.
 check_paths_from(){
   local list
   list="$(mktemp)"
@@ -175,30 +185,22 @@ check_paths_from(){
   rm -f "$list"
 }
 
-scan_tracked(){
-  apply_rules "$SECRET_RULES" 1,2
-  scan_netrc_split 1,2
-  apply_rules "$HYGIENE_RULES" 1,2
-  apply_rules "$(denylist_rules)" 1,2
+# scan_tree [--cached]: the working tree, or the whole index (what a commit will contain).
+scan_tree(){
+  apply_rules "$SECRET_RULES" "$@"
+  scan_netrc_split "$@"
+  apply_rules "$HYGIENE_RULES" "$@"
+  apply_rules "$(denylist_rules)" "$@"
   check_paths_from git ls-files -z
 }
+scan_tracked(){ scan_tree; }
+scan_staged(){ scan_tree --cached; }
 
-# The whole index is scanned, content and file names, which is what a commit will contain: a
-# forbidden file committed earlier with the hooks bypassed stays in every later snapshot. Git
-# points GIT_INDEX_FILE at the right index for partial commits, so it is left untouched.
-scan_staged(){
-  apply_rules "$SECRET_RULES" 1,2 --cached
-  scan_netrc_split 1,2 --cached
-  apply_rules "$HYGIENE_RULES" 1,2 --cached
-  apply_rules "$(denylist_rules)" 1,2 --cached
-  check_paths_from git ls-files -z
-}
-
-# Snapshots, not diffs: merges and renames are covered, and each commit is searched in full.
+# Snapshots, not diffs, so merges and renames are covered.
 scan_commit_chunk(){
-  apply_rules "$SECRET_RULES" 1-3 "$@"
-  scan_netrc_split 1-3 "$@"
-  apply_rules "$(denylist_rules)" 1-3 "$@"
+  apply_rules "$SECRET_RULES" "$@"
+  scan_netrc_split "$@"
+  apply_rules "$(denylist_rules)" "$@"
 }
 
 scan_history(){
@@ -211,12 +213,11 @@ scan_history(){
     if (( ${#chunk[@]} == 100 )); then scan_commit_chunk "${chunk[@]}"; chunk=(); fi
   done <<< "$commits"
   if (( ${#chunk[@]} > 0 )); then scan_commit_chunk "${chunk[@]}"; fi
-  # -m lists a merge's own changes too, so a file added while resolving a merge is checked.
+  # -m includes files added while resolving a merge.
   check_paths_from git log -m --name-only --format= -z "${revs[@]}"
 }
 
-# file_matches <regex> <file>: succeeds when a line matches and fails when none does; any
-# other grep status fails the scan.
+# file_matches <regex> <file>: any grep status other than match or no match fails the scan.
 file_matches(){
   local rc=0
   grep -qaE -e "$1" -- "$2" 2>/dev/null || rc=$?
@@ -226,50 +227,18 @@ file_matches(){
   esac
 }
 
-# scan_netrc_split_file <file>: the --path counterpart of scan_netrc_split.
-scan_netrc_split_file(){
-  local file="$1" out hit rc=0
-  if ! file_matches "$NETRC_MACHINE" "$file" || ! file_matches "$NETRC_LOGIN" "$file"; then return 0; fi
-  out="$(grep -naE -e "$NETRC_PASSWORD" -- "$file" 2>/dev/null | tr -d '\0')" || rc=$?
-  case "$rc" in
-    0) ;;
-    1) return 0 ;;
-    *) fail_scan "grep failed for rule 'netrc-password' on $file" ;;
-  esac
-  while IFS= read -r hit; do
-    if [[ "$hit" == *"$ALLOW_MARKER"* ]]; then continue; fi
-    report "$file:${hit%%:*}" netrc-password
-  done <<< "$out"
-}
-
 scan_paths(){
-  local file line label regex flags out hit rc
-  for file in "$@"; do
-    [[ -f "$file" ]] || continue
-    while IFS= read -r line; do
-      label="${line%%@@*}"
-      regex="${line#*@@}"
-      flags="-naE"
-      case "$label" in i:*) flags="-naEi"; label="${label#i:}" ;; esac
-      rc=0
-      out="$(grep "$flags" -e "$regex" -- "$file" 2>/dev/null | tr -d '\0')" || rc=$?
-      case "$rc" in
-        0) ;;
-        1) continue ;;
-        *) fail_scan "grep failed for rule '$label' on $file" ;;
-      esac
-      while IFS= read -r hit; do
-        if [[ "$hit" == *"$ALLOW_MARKER"* ]]; then continue; fi
-        report "$file:${hit%%:*}" "$label"
-      done <<< "$out"
-    done <<< "$SECRET_RULES"
-    scan_netrc_split_file "$file"
+  for PATH_FILE in "$@"; do
+    [[ -f "$PATH_FILE" ]] || continue
+    apply_rules "$SECRET_RULES"
+    scan_netrc_split
   done
 }
 
 main(){
   local mode="${1:---tracked}" top denylist
   if (( $# > 0 )); then shift; fi
+  MODE="${mode#--}"
   case "$mode" in
     -h|--help) usage; exit 0 ;;
     --path)
@@ -279,12 +248,13 @@ main(){
     --tracked|--staged|--history)
       top="$(git rev-parse --show-toplevel 2>/dev/null)" || fail_scan "not inside a git repository"
       denylist="${SCAN_SECRETS_DENYLIST:-$HOME/.config/dotfiles/denylist}"
-      # A missing default file is normal. A path the caller named explicitly that does not
-      # exist is a typo, and carrying on would silently skip the private-pattern check.
+      # A missing default denylist is normal; a missing explicit one is a typo.
       if [[ -n "${SCAN_SECRETS_DENYLIST:-}" && ! -e "$denylist" ]]; then fail_scan "SCAN_SECRETS_DENYLIST points at $denylist, which does not exist"; fi
       if [[ -e "$denylist" && ! -r "$denylist" ]]; then fail_scan "cannot read the denylist $denylist"; fi
       cd "$top"
-      "scan_${mode#--}" "$@"
+      NAMES="$(mktemp)" || fail_scan "could not create a temporary file"
+      trap 'rm -f "$NAMES"' EXIT
+      "scan_$MODE" "$@"
       ;;
     *) usage >&2; exit 2 ;;
   esac

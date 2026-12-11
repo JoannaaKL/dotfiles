@@ -1,6 +1,5 @@
 # ---------- Homebrew ----------
-# Login shells get this from ~/.zprofile. Repeat it so non-login shells (IDE terminals)
-# and a fresh Mac without a Homebrew line in ~/.zprofile still find brew-installed tools.
+# Also for non-login shells (IDE terminals) and a Mac without the ~/.zprofile line.
 if [[ -z "${HOMEBREW_PREFIX:-}" ]]; then
   for _brew in /opt/homebrew/bin/brew /usr/local/bin/brew /home/linuxbrew/.linuxbrew/bin/brew; do
     if [[ -x "$_brew" ]]; then
@@ -17,7 +16,7 @@ export GOPATH="$HOME/go"
 export PATH="$HOME/.local/bin:$HOME/bin:$GOPATH/bin:/usr/local/bin:$PATH"
 
 # ---------- Go ----------
-# GOPROXY/GONOSUMDB and any private module proxy live in ~/.zshrc.local (untracked).
+# Private module proxies live in ~/.zshrc.local.
 export GOPRIVATE=
 export GONOPROXY=
 
@@ -58,21 +57,9 @@ alias copen="gh codespace code"
 alias cssh="gh codespace ssh --config"
 alias tailscale="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 
-# ── Sparse checkout ──
-alias sclone="sparse-checkout.sh clone"
-alias sconvert="sparse-checkout.sh convert"
-alias sbulk="sparse-checkout.sh bulk-convert"
-alias slist="sparse-checkout.sh list"
-alias sadd="sparse-checkout.sh add"
-alias sremove="sparse-checkout.sh remove"
-alias spull="sparse-checkout.sh pull"
-alias sbpull="sparse-checkout.sh bulk-pull"
-
 export SPACESHIP_CONFIG="$HOME/.spaceship.zsh"
 export EDITOR=nvim
 export GPG_TTY=$TTY   # zsh sets $TTY itself; avoids forking tty(1) on every shell start
 
-# ---------- Local overrides (not tracked in git) ----------
-# Machine-specific and employer-specific values (hosts, proxies, SAVE_RESULTS_DIR, tokens
-# via a password manager) go here. See .zshrc.local.example.
+# ---------- Machine-local settings (untracked, see .zshrc.local.example) ----------
 [ -f ~/.zshrc.local ] && source ~/.zshrc.local

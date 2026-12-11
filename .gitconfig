@@ -22,8 +22,8 @@
 [pull]
   	ff = only
 [user]
-  	email = joannaakl@github.com
   	name = JoannaaKL
+  	useConfigOnly = true
 [credential "https://github.com"]
 	helper =
 	helper = !gh auth git-credential

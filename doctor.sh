@@ -27,8 +27,6 @@ pass(){ printf '  \033[32m✓\033[0m %s\n' "$*"; PASSED=$((PASSED + 1)); }
 caution(){ printf '  \033[33m!\033[0m %s\n' "$*"; WARNED=$((WARNED + 1)); }
 problem(){ printf '  \033[31m✗\033[0m %s\n' "$*"; FAILED=$((FAILED + 1)); }
 
-usage(){ awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "${BASH_SOURCE[0]}"; }
-
 check_tools(){
   section "Tools"
   local entry bin need
@@ -42,21 +40,18 @@ check_tools(){
       caution "$bin not found (run install.sh)"
     fi
   done
+  if has_git_email; then pass "git user.email is set"; else caution "git user.email is not set, so git refuses to commit; $(git_email_hint)"; fi
 }
 
-# True when the file a symlink points to sits in a git clone and has uncommitted edits.
 symlink_target_is_dirty(){
-  local link_target dir changes
+  local link_target changes
   link_target="$(readlink "$1")"
-  dir="$(dirname "$link_target")"
-  git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 || return 1
-  changes="$(git --no-optional-locks -C "$dir" status --porcelain --untracked-files=no -- "$(basename "$link_target")")" || return 1
-  [[ -n "$changes" ]]
+  changes="$(git_file_changes "$(dirname "$link_target")" "$(basename "$link_target")")" && [[ -n "$changes" ]]
 }
 
 check_links(){
   section "Deployed files"
-  local pair src dst current entry name kind target expected actual loaded
+  local pair src dst current entry name kind target loaded
   for pair in "${LINKED_DOTFILES[@]}"; do
     src="$SCRIPT_DIR/${pair%%:*}"
     dst="$HOME/${pair#*:}"
@@ -82,19 +77,17 @@ check_links(){
         caution "$target is a symlink into the repo; run install.sh to turn it into a local file"
       fi
     elif [[ -f "$target" ]]; then
-      expected="$(managed_block "$kind" "$SCRIPT_DIR/$name")"
-      actual="$(awk -v b="$WRAPPER_BEGIN" -v e="$WRAPPER_END" '$0 == b { p = 1 } p { print } $0 == e { p = 0 }' "$target")"
-      if [[ -z "$actual" ]]; then
+      loaded="$(managed_block_target "$kind" "$target")" || loaded=""
+      if ! has_managed_block "$target"; then
         caution "$target has no managed block (run install.sh)"
-      elif [[ "$actual" == "$expected" ]]; then
+      elif [[ -z "$loaded" ]]; then
+        caution "the managed block in $target does not load $name (run install.sh to refresh it)"
+      elif [[ "$loaded" -ef "$SCRIPT_DIR/$name" ]]; then
         pass "$target loads $name from this clone"
+      elif [[ -n "$loaded" && -f "$loaded" ]]; then
+        caution "$target loads $name from another clone that still exists ($loaded); DOTFILES_FORCE=1 ./install.sh loads this one instead"
       else
-        loaded="$(managed_block_target "$kind" "$target")" || loaded=""
-        if [[ -n "$loaded" && -f "$loaded" ]]; then
-          caution "$target loads $name from another clone that still exists ($loaded); DOTFILES_FORCE=1 ./install.sh loads this one instead"
-        else
-          caution "$target loads $name from a clone that is gone (run install.sh to refresh)"
-        fi
+        caution "$target loads $name from a clone that is gone (run install.sh to refresh)"
       fi
     else
       caution "$target is missing (run install.sh)"
@@ -181,6 +174,9 @@ check_shell(){
   section "Shell"
   if [[ -f "$HOME/.oh-my-zsh/oh-my-zsh.sh" ]]; then pass "Oh My Zsh installed"; else problem "Oh My Zsh missing (run install.sh)"; fi
   if [[ -e "$HOME/.oh-my-zsh/custom/themes/spaceship.zsh-theme" ]]; then pass "Spaceship theme installed"; else caution "Spaceship theme missing (run install.sh)"; fi
+  if [[ "${CODESPACES:-}" != true ]]; then
+    if has_nerd_font; then pass "Meslo Nerd Font installed"; else caution "Meslo Nerd Font missing (run install.sh)"; fi
+  fi
   if (( TIME )); then measure_startup; fi
 }
 
@@ -205,8 +201,8 @@ main(){
     case "$arg" in
       --fix)  FIX=1 ;;
       --time) TIME=1 ;;
-      -h|--help) usage; exit 0 ;;
-      *) usage >&2; exit 2 ;;
+      -h|--help) print_usage; exit 0 ;;
+      *) print_usage >&2; exit 2 ;;
     esac
   done
   init_homebrew || true

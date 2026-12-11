@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 #
-# Fixture-based tests for the safety and install logic: scanner, hooks, safe_link, local
-# wrappers, credential permissions, private overlay, doctor and the installer end to end.
-# Everything runs in a temp directory with HOME pointed into it, brew/sudo/apt-get stubbed,
-# and fake secrets built at runtime, so real files are never touched. Run with: make test
+# Fixture tests for the scanner, hooks, installer, doctor and snapshot. Everything runs in a temp
+# HOME with package managers and Terminal stubbed, so real files are never touched: make test
 
 set -euo pipefail
 
@@ -17,7 +15,8 @@ export GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.test
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.test
 export STUB_LOG="$WORK/stub.log"
-unset CODESPACES DOTFILES_PRIVATE DOTFILES_FORCE GOPROXY_NETRC_HOST GITHUB_TOKEN SCAN_SECRETS_DENYLIST ZSH STUB_BREW_FAIL STUB_APT_FAIL STUB_HOMEBREW_FAIL XDG_STATE_HOME TERMINAL_IMPORT_TIMEOUT
+unset CODESPACES DOTFILES_PRIVATE DOTFILES_FORCE GOPROXY_NETRC_HOST GITHUB_TOKEN SCAN_SECRETS_DENYLIST ZSH STUB_BREW_FAIL STUB_APT_FAIL STUB_HOMEBREW_FAIL XDG_STATE_HOME TERMINAL_IMPORT_TIMEOUT STUB_TERMINAL_IMPORT_DELAY STUB_DEFAULTS_FAIL
+export STUB_TERMINAL_DIR="$WORK/terminal"
 # Ambient git settings (and the repo a calling hook points at) must not reach the fixtures.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_GLOBAL
 mkdir -p "$HOME" "$WORK/stubs"
@@ -26,10 +25,8 @@ PASSED=0
 FAILED=0
 
 # ------------- Harness -------------
-# run <name> <function>: the function runs in a subshell with errexit, so its first failing
-# step stops it. The status is captured from a plain assignment with errexit off in the parent:
-# inside an if condition, bash 5 ignores errexit in the subshell, and a failing step followed
-# by a passing one would be counted as a pass.
+# run <name> <function>: the status comes from a plain assignment, not an if condition, where
+# bash 5 would ignore errexit in the subshell and count a failing step as a pass.
 run(){
   local name="$1" output status
   shift
@@ -138,7 +135,59 @@ fi
 exit 0
 EOF
   printf '#!/bin/sh\nexit 0\n' > "$WORK/stubs/nvim"
+  make_terminal_app_stubs
   chmod +x "$WORK/stubs/"*
+}
+
+# open, defaults and plutil backed by $STUB_TERMINAL_DIR, where the profile is already imported.
+# An opened profile appears after $STUB_TERMINAL_IMPORT_DELAY reads, as Terminal imports it late.
+make_terminal_app_stubs(){
+  mkdir -p "$STUB_TERMINAL_DIR"
+  printf 'Basic\nSolarized Light\n' > "$STUB_TERMINAL_DIR/profiles"
+  : > "$STUB_TERMINAL_DIR/pending"
+  cat > "$WORK/stubs/open" <<'EOF'
+#!/bin/sh
+echo "open $*" >> "$STUB_LOG"
+for arg do last="$arg"; done
+[ -f "$last" ] || echo "opened a missing file" >> "$STUB_LOG"
+basename "$last" .terminal >> "$STUB_TERMINAL_DIR/pending"
+echo "${STUB_TERMINAL_IMPORT_DELAY:-0}" > "$STUB_TERMINAL_DIR/delay"
+EOF
+  cat > "$WORK/stubs/defaults" <<'EOF'
+#!/bin/sh
+dir="$STUB_TERMINAL_DIR"
+if [ "$1" = export ]; then
+  if [ -s "$dir/pending" ]; then
+    left="$(cat "$dir/delay")"
+    if [ "$left" -le 0 ]; then
+      cat "$dir/pending" >> "$dir/profiles"
+      : > "$dir/pending"
+    else
+      echo $((left - 1)) > "$dir/delay"
+    fi
+  fi
+  cat "$dir/profiles"
+  exit 0
+fi
+echo "defaults $*" >> "$STUB_LOG"
+for arg do last="$arg"; done
+grep -qxF "$last" "$dir/profiles" || echo "defaults written before $last was imported" >> "$STUB_LOG"
+case "$*" in *"${STUB_DEFAULTS_FAIL:-no failure}"*) exit 1 ;; esac
+EOF
+  cat > "$WORK/stubs/plutil" <<'EOF'
+#!/bin/sh
+case "$1" in
+  -extract)
+    profiles="$(cat)"
+    printf '%s\n' "$profiles" | grep -qxF "${2#Window Settings.}" ;;
+  -convert) cat ;;
+  -replace)
+    for arg do last="$arg"; done
+    [ -f "$last" ] || { echo "plutil -replace on a missing file" >> "$STUB_LOG"; exit 1; }
+    echo "plutil -replace $2" >> "$STUB_LOG" ;;
+  *) exit 2 ;;
+esac
+EOF
 }
 
 # tree_state: every file and symlink under $HOME (minus .git), with content checksums.
@@ -175,6 +224,24 @@ t_scan_allow_marker_suppresses_a_deliberate_match(){
   printf 'export X=%s # scan-secrets:allow\n' "$(fake_token)" > env.sh
   git add env.sh
   ./scan-secrets.sh --staged
+}
+
+t_scan_allow_marker_in_a_file_name_is_not_an_exemption(){
+  new_repo "$WORK/s3b"
+  cd "$WORK/s3b"
+  local name="p:scan-secrets:allow/t.txt" out
+  mkdir "p:scan-secrets:allow"
+  printf 'T=%s\n' "$(fake_token)" > "$name"
+  git add -A
+  out="$(./scan-secrets.sh --staged 2>&1 || true)"
+  assert_contains "$out" "$name:1 [github-token]"
+  git commit -q -m "add token"
+  out="$(./scan-secrets.sh --tracked 2>&1 || true)"
+  assert_contains "$out" "$name:1 [github-token]"
+  out="$(./scan-secrets.sh --history HEAD 2>&1 || true)"
+  assert_contains "$out" "$(git rev-parse --short=8 HEAD) $name:1 [github-token]"
+  out="$(./scan-secrets.sh --path "$name" 2>&1 || true)"
+  assert_contains "$out" "$name:1 [github-token]"
 }
 
 t_scan_netrc_flags_literal_passwords_not_variables(){
@@ -477,8 +544,7 @@ t_scan_finds_credentials_in_binary_files(){
   assert_status 1 ./scan-secrets.sh --path blob.bin
 }
 
-# Content rules cover the whole index, so file names must too: a forbidden file committed
-# earlier with the hooks bypassed stays in every later snapshot.
+# A forbidden file committed earlier with the hooks bypassed stays in every later snapshot.
 t_scan_staged_checks_every_indexed_file_name(){
   new_repo "$WORK/s16"
   cd "$WORK/s16"
@@ -494,8 +560,6 @@ t_scan_staged_checks_every_indexed_file_name(){
   ./scan-secrets.sh --staged
 }
 
-# The scanner parses git's output, so a user's color.ui=always, grep.column or
-# log.showRoot=false must not blind it.
 t_scan_output_does_not_depend_on_ambient_git_settings(){
   new_repo "$WORK/s17"
   cd "$WORK/s17"
@@ -713,7 +777,7 @@ t_apt_setup_installs_only_missing_tools_and_retries_one_at_a_time(){
   : > "$STUB_LOG"
   out="$(STUB_APT_FAIL=" gh" PATH="$WORK/apt-bin" apt_setup 2>&1)"
   assert_file_has "$STUB_LOG" "apt-get install -y tmux"
-  assert_contains "$out" "Could not install gh from apt"
+  assert_contains "$out" "Could not install gh; install it yourself"
   assert_contains "$out" "install it from https://cli.github.com"
   assert_eq "$(grep -c 'apt-get update' "$STUB_LOG")" 1
 }
@@ -789,16 +853,26 @@ EOF
   assert_eq "$(cat "$STUB_LOG")" "sudo -v"
 }
 
-t_macos_setup_runs_brew_bundle_only_when_something_is_missing(){
-  use_home brew-check
+t_macos_setup_installs_only_missing_packages(){
+  use_home brew-missing
   use_helpers "$ROOT"
+  local bin="$WORK/brew-missing-bin" entry cmd
+  fresh_dir "$bin"
+  ln -s "$WORK/stubs/brew" "$bin/brew"
+  for entry in "${DEPENDENCIES[@]}" copilot; do
+    cmd="${entry%%:*}"
+    case "$cmd" in jq|rg) ;; *) printf '#!/bin/sh\n' > "$bin/$cmd" ;; esac
+  done
+  chmod +x "$bin/"*
   : > "$STUB_LOG"
-  PATH="$WORK/stubs:$PATH" macos_setup >/dev/null
-  assert_file_has "$STUB_LOG" "brew bundle check --no-upgrade --file=$ROOT/Brewfile"
-  assert_file_lacks "$STUB_LOG" "brew bundle --no-upgrade"
+  PATH="$bin" macos_setup >/dev/null
+  assert_eq "$(cat "$STUB_LOG")" "brew install jq ripgrep"
+  printf '#!/bin/sh\n' > "$bin/jq"
+  printf '#!/bin/sh\n' > "$bin/rg"
+  chmod +x "$bin/jq" "$bin/rg"
   : > "$STUB_LOG"
-  STUB_BREW_FAIL="bundle check" PATH="$WORK/stubs:$PATH" macos_setup >/dev/null
-  assert_file_has "$STUB_LOG" "brew bundle --no-upgrade --file=$ROOT/Brewfile"
+  PATH="$bin" macos_setup >/dev/null
+  assert_empty "$(cat "$STUB_LOG")"
 }
 
 # ------------- Local wrappers -------------
@@ -826,8 +900,6 @@ t_zsh_wrapper_survives_tool_appends_and_a_moved_clone(){
   assert_file_lacks "$HOME/.zshrc" "dotfiles/.zshrc"
 }
 
-# A block that loads a second clone which still exists is left alone: repointing it to a
-# worktree that is later deleted would silently drop the whole shell and git configuration.
 t_wrapper_is_not_repointed_to_a_second_live_clone(){
   use_home second-clone
   new_clone "$HOME/clone-a"
@@ -849,8 +921,6 @@ t_wrapper_is_not_repointed_to_a_second_live_clone(){
   done
 }
 
-# Some people make ~/.zshrc read-only so that tools cannot append to it. A block that is
-# already current must not need a write, and a refresh must keep the mode.
 t_managed_block_refresh_works_on_a_read_only_file(){
   use_home block-readonly
   new_clone "$HOME/dotfiles"
@@ -994,9 +1064,7 @@ t_wrap_replaces_dangling_links_and_protects_malformed_files(){
   assert_empty "$(find "$HOME" -maxdepth 1 -name '.zshrc.bak.*')"
 }
 
-# The refresh must leave ~/.zshrc and ~/.gitconfig byte for byte intact when mktemp, awk or cp
-# fails, and must say so. It runs after "|| rc=$?", where errexit is off, as it also is inside
-# a command substitution: every step has to be checked explicitly.
+# Runs after "|| rc=$?", where errexit is off as in a command substitution.
 t_managed_block_refresh_leaves_the_file_intact_when_a_step_fails(){
   use_home block-fail
   new_clone "$HOME/dotfiles"
@@ -1063,8 +1131,6 @@ t_snapshot_copies_clean_files_and_skips_credentials(){
   assert_lacks "$out" "abcdef123456"
 }
 
-# The shipped global ignore lists .zshrc.local, so without an exception in the overlay a plain
-# "git add -A" would skip the file the overlay exists for, and a wiped Mac would lose it.
 t_snapshot_keeps_files_that_a_global_ignore_would_hide(){
   use_home snapshot-ignored
   cp "$ROOT/.gitignore_global" "$HOME/.gitignore"
@@ -1117,8 +1183,6 @@ t_snapshot_never_writes_through_a_symlinked_gitignore(){
   assert_missing "$WORK/ign-not-created"
 }
 
-# The snapshot only adds and updates files, so an overlay file whose source is gone would be
-# restored onto the next Mac as it was. It is listed, never deleted.
 t_snapshot_reports_overlay_files_it_did_not_refresh(){
   use_home snapshot-stale
   mkdir -p "$HOME/.ssh" "$HOME/.copilot/skills/demo"
@@ -1155,8 +1219,7 @@ t_snapshot_refuses_an_overlay_inside_the_public_repo(){
   cd "$ROOT"
   assert_status 1 env DOTFILES_PRIVATE=private-overlay-test "$ROOT/snapshot-private.sh"
   assert_missing "$ROOT/private-overlay-test"
-  # On a case-insensitive volume (the macOS default) a differently cased path is the same
-  # directory, so a string comparison would let the overlay land inside the public repo.
+  # On a case-insensitive volume a differently cased path is the same directory.
   local shouty
   shouty="$(dirname "$ROOT")/$(basename "$ROOT" | tr '[:lower:]' '[:upper:]')"
   if [[ "$shouty" != "$ROOT" && -d "$shouty" ]]; then
@@ -1204,6 +1267,13 @@ t_doctor_reports_loose_permissions_bad_identity_files_and_tool_written_links(){
   assert_contains "$out" "uncommitted edits"
   assert_contains "$out" "no credentials or machine-specific paths in tracked files"
   assert_contains "$out" "no private-pattern denylist"
+  assert_contains "$out" "git user.email is not set"
+  assert_contains "$out" "set it locally with"
+  printf '[core]\n' > "$HOME/live-clone/no-email.gitconfig"
+  ln -s "$HOME/live-clone/no-email.gitconfig" "$HOME/.gitconfig"
+  out="$("$ROOT/doctor.sh" 2>&1 || true)"
+  assert_contains "$out" "once ~/.gitconfig is a local file"
+  rm "$HOME/.gitconfig"
   mkdir -p "$HOME/.config/dotfiles"
   printf 'zzz-no-such-host-[0-9]+\n' > "$HOME/.config/dotfiles/denylist"
   out="$("$ROOT/doctor.sh" 2>&1 || true)"
@@ -1225,6 +1295,14 @@ t_doctor_tells_another_live_clone_from_a_gone_one(){
   rm -rf "$HOME/other-clone"
   out="$("$ROOT/doctor.sh" 2>&1 || true)"
   assert_contains "$out" "a clone that is gone"
+  use_helpers "$ROOT"
+  DOTFILES_FORCE=1 wrap_local_file .zshrc zsh >/dev/null 2>&1
+  out="$("$ROOT/doctor.sh" 2>&1 || true)"
+  assert_contains "$out" "$HOME/.zshrc loads .zshrc from this clone"
+  awk '{ if (index($0, "if [[ -r")) print "# " $0; else print }' "$HOME/.zshrc" > "$HOME/.zshrc.new"
+  mv "$HOME/.zshrc.new" "$HOME/.zshrc"
+  out="$("$ROOT/doctor.sh" 2>&1 || true)"
+  assert_contains "$out" "does not load .zshrc"
 }
 
 # ------------- Installer -------------
@@ -1249,7 +1327,7 @@ prepare_brew_bootstrap(){
   sed -E 's@(/opt/homebrew|/usr/local|/home/linuxbrew/\.linuxbrew)(/bin/brew)?@"$HOME/brew-prefixes\1\2"@g' \
     "$ROOT/helpers.sh" > "$clone/helpers.sh"
   printf '#!/bin/sh\necho Darwin\n' > "$bin/uname"
-  ln -s "$WORK/stubs/nvim" "$bin/nvim"
+  ln -s "$WORK/stubs/nvim" "$WORK/stubs/open" "$WORK/stubs/defaults" "$WORK/stubs/plutil" "$bin/"
   cat > "$bin/curl" <<'EOF'
 #!/bin/sh
 set -eu
@@ -1282,11 +1360,11 @@ EOF
 t_install_bootstraps_homebrew_and_reuses_it_on_rerun(){
   prepare_brew_bootstrap brew-bootstrap
   local clone="$HOME/dotfiles" out
-  out="$(STUB_BREW_FAIL='bundle check' "$clone/install.sh" 2>&1)" || { printf '%s\n' "$out"; return 1; }
+  out="$("$clone/install.sh" 2>&1)" || { printf '%s\n' "$out"; return 1; }
   assert_contains "$out" "Bootstrap complete"
   assert_eq "$(grep -cxF 'download Homebrew' "$STUB_LOG")" 1
   assert_eq "$(grep -cxF 'install Homebrew' "$STUB_LOG")" 1
-  assert_file_has "$STUB_LOG" "brew bundle --no-upgrade --file=$clone/Brewfile"
+  assert_file_has "$STUB_LOG" "brew install "
   assert_symlink "$HOME/.tmux.conf"
   assert_empty "$(find "$TMPDIR" -mindepth 1)"
 
@@ -1294,7 +1372,6 @@ t_install_bootstraps_homebrew_and_reuses_it_on_rerun(){
   out="$("$clone/install.sh" 2>&1)"
   assert_contains "$out" "Bootstrap complete"
   assert_file_lacks "$STUB_LOG" "download Homebrew"
-  assert_file_has "$STUB_LOG" "brew bundle check --no-upgrade --file=$clone/Brewfile"
 }
 
 t_install_stops_when_homebrew_bootstrap_fails(){
@@ -1313,7 +1390,7 @@ t_install_stops_when_homebrew_bootstrap_fails(){
       install) assert_contains "$out" "Homebrew installation failed" ;;
       missing) assert_contains "$out" "brew was not found" ;;
     esac
-    assert_file_lacks "$STUB_LOG" "brew bundle"
+    assert_file_lacks "$STUB_LOG" "brew install"
     assert_missing "$HOME/.tmux.conf"
     assert_empty "$(find "$TMPDIR" -mindepth 1)"
   done
@@ -1330,15 +1407,62 @@ t_install_end_to_end_and_second_run_changes_nothing(){
   assert_regular_file "$HOME/.gitconfig"
   assert_eq "$(file_mode "$HOME/.zshrc.local")" 600
   assert_eq "$(git -C "$clone" config --local --get core.hooksPath)" .githooks
-  assert_eq "$(git config --get user.email)" "$(git config --file "$clone/.gitconfig" --get user.email)"
-  if [[ "$(uname -s)" == Darwin ]]; then
-    assert_file_has "$STUB_LOG" "brew bundle check --no-upgrade --file=$clone/Brewfile"
-  fi
+  assert_file_has "$WORK/install-1.log" "git has no user.email"
   local first second
   first="$(tree_state)"
   "$clone/install.sh" > "$WORK/install-2.log" 2>&1
   second="$(tree_state)"
   assert_eq "$second" "$first"
+  git config --global user.email me@example.test
+  "$clone/install.sh" > "$WORK/install-3.log" 2>&1
+  assert_file_lacks "$WORK/install-3.log" "user.email"
+  assert_status 1 git config --file "$clone/.gitconfig" --get user.email
+}
+
+t_install_on_macos_with_everything_present_installs_nothing(){
+  prepare_install_home everything-present
+  local clone="$HOME/dotfiles" bin="$WORK/present-bin" entry cmd run
+  copy_repo "$clone"
+  fresh_dir "$bin"
+  printf '#!/bin/sh\necho Darwin\n' > "$bin/uname"
+  for entry in "${DEPENDENCIES[@]}" copilot; do
+    cmd="${entry%%:*}"
+    has_command "$cmd" || printf '#!/bin/sh\n' > "$bin/$cmd"
+  done
+  chmod +x "$bin/"*
+  mkdir -p "$HOME/Library/Fonts"
+  : > "$HOME/Library/Fonts/MesloLGSNerdFont-Regular.ttf"
+  : > "$STUB_LOG"
+  for run in 1 2; do
+    PATH="$bin:$PATH" "$clone/install.sh" > "$WORK/present-$run.log" 2>&1
+  done
+  assert_empty "$(cat "$STUB_LOG")"
+  assert_file_has "$WORK/present-2.log" "Meslo Nerd Font is already installed"
+  assert_file_has "$WORK/present-2.log" "Terminal profile Solarized Light is already installed"
+}
+
+t_install_removes_retired_links_into_this_clone_only(){
+  prepare_install_home retired
+  local clone="$HOME/dotfiles" other="$WORK/other-clone" skills="$HOME/.copilot/skills"
+  copy_repo "$clone"
+  mkdir -p "$HOME/.local/bin" "$HOME/bin" "$skills/catchup" "$skills/pr-review-loop" "$skills/multi-model-pr-loop"
+  ln -s "$clone/.local/bin/catchup" "$HOME/.local/bin/catchup"
+  ln -s "$clone/sparse-checkout.sh" "$HOME/bin/sparse-checkout.sh"
+  ln -s "$clone/.gitignore" "$HOME/.gitignore"
+  ln -s "$clone/.copilot/skills/catchup/SKILL.md" "$skills/catchup/SKILL.md"
+  ln -s "$clone/.copilot/skills/pr-review-loop/SKILL.md" "$skills/pr-review-loop/SKILL.md"
+  : > "$skills/pr-review-loop/notes.md"
+  ln -s "$other/.local/bin/pr-review" "$HOME/.local/bin/pr-review"
+  ln -s "$other/.copilot/skills/multi-model-pr-loop/SKILL.md" "$skills/multi-model-pr-loop/SKILL.md"
+  "$clone/install.sh" > "$WORK/retired.log" 2>&1
+  assert_missing "$HOME/.local/bin/catchup"
+  assert_missing "$HOME/bin/sparse-checkout.sh"
+  assert_missing "$skills/catchup"
+  assert_missing "$skills/pr-review-loop/SKILL.md"
+  assert_exists "$skills/pr-review-loop/notes.md"
+  assert_eq "$(readlink "$HOME/.gitignore")" "$clone/.gitignore_global"
+  assert_symlink "$HOME/.local/bin/pr-review"
+  assert_symlink "$skills/multi-model-pr-loop/SKILL.md"
 }
 
 t_install_migrates_clean_legacy_symlinks(){
@@ -1347,11 +1471,9 @@ t_install_migrates_clean_legacy_symlinks(){
   copy_repo "$clone"
   ln -s "$clone/.zshrc" "$HOME/.zshrc"
   ln -s "$clone/.gitconfig" "$HOME/.gitconfig"
-  ln -s "$clone/.gitignore" "$HOME/.gitignore"
   "$clone/install.sh" > "$WORK/migrate.log" 2>&1
   assert_not_symlink "$HOME/.zshrc"
   assert_not_symlink "$HOME/.gitconfig"
-  assert_eq "$(readlink "$HOME/.gitignore")" "$clone/.gitignore_global"
 }
 
 t_install_leaves_a_dirty_legacy_symlink_alone(){
@@ -1391,8 +1513,6 @@ t_install_survives_failing_package_installs(){
   assert_file_has "$WORK/brew-fails.log" "overlay Brewfile reported failures"
 }
 
-# A failing clone must not leave the secret-scan hooks off or the later links undone, but it
-# must still show up in the exit status.
 t_install_continues_after_a_failed_clone_and_still_enables_hooks(){
   use_home clone-fails
   export PATH="$WORK/stubs:$PATH" CODESPACES=true
@@ -1407,15 +1527,13 @@ t_install_continues_after_a_failed_clone_and_still_enables_hooks(){
   [ "$rc" -ne 0 ] || { echo "a failed clone was not reflected in the exit status"; return 1; }
   assert_eq "$(git -C "$clone" config --local --get core.hooksPath)" .githooks
   assert_regular_file "$HOME/.zshrc"
-  assert_symlink "$HOME/.local/bin/catchup"
-  assert_symlink "$HOME/bin/sparse-checkout.sh"
+  assert_symlink "$HOME/.tmux.conf"
   assert_file_has "$WORK/clone-fails.log" "install_oh_my_zsh"
   assert_file_has "$WORK/clone-fails.log" "Spaceship theme is skipped"
   assert_file_lacks "$WORK/clone-fails.log" "install_spaceship failed"
   assert_missing "$HOME/.oh-my-zsh/custom/themes/spaceship-prompt"
 }
 
-# Hooks are enabled before any step that can fail hard (here every ln fails), not after it.
 t_install_enables_hooks_before_a_step_that_aborts(){
   use_home hooks-first
   export PATH="$WORK/stubs:$PATH" CODESPACES=true
@@ -1440,7 +1558,7 @@ t_apt_setup_warns_instead_of_aborting_when_apt_fails(){
   assert_contains "$out" "apt-get update failed"
   assert_file_has "$STUB_LOG" "apt-get install -y"
   out="$(STUB_APT_FAIL=install PATH="$WORK/apt-bin" apt_setup 2>&1)"
-  assert_contains "$out" "apt-get install failed"
+  assert_contains "$out" "Installing them together failed"
   out="$(PATH="$WORK/empty-bin" apt_setup 2>&1)"
   assert_contains "$out" "apt-get not found"
 }
@@ -1492,12 +1610,8 @@ t_spaceship_incomplete_directory_is_moved_aside_and_the_theme_is_linked(){
   assert_eq "$(find "$themes" -maxdepth 1 -name 'spaceship-prompt.partial.*' | wc -l | tr -d ' ')" 1
 }
 
-# make_terminal_stubs <dir>: a macOS uname, a sleep that returns at once, a curl that writes a
-# stand-in profile, a shasum that reports $STUB_PROFILE_SHA256 (the pinned checksum unless a
-# test changes it), and open/defaults/plutil backed by files in $STUB_TERMINAL_DIR, so neither
-# the network nor the real Terminal is touched. An opened profile shows up after
-# $STUB_TERMINAL_IMPORT_DELAY more preference reads, like Terminal importing it after open has
-# returned. Downloads land in $TMPDIR, which starts empty.
+# make_terminal_stubs <dir>: a macOS uname, an instant sleep, a curl that writes a stand-in
+# profile, a shasum that reports $STUB_PROFILE_SHA256, and a Terminal without the profile yet.
 make_terminal_stubs(){
   local bin="$1"
   mkdir -p "$bin" "$STUB_TERMINAL_DIR"
@@ -1505,7 +1619,7 @@ make_terminal_stubs(){
   : > "$STUB_TERMINAL_DIR/pending"
   export TMPDIR="$HOME/tmp"
   mkdir -p "$TMPDIR"
-  STUB_PROFILE_SHA256="$(sed -n 's/^TERMINAL_PROFILE_SHA256="\(.*\)"$/\1/p' "$ROOT/install-themes.sh")"
+  STUB_PROFILE_SHA256="$(sed -n 's/^TERMINAL_PROFILE_SHA256="\(.*\)"$/\1/p' "$ROOT/install.sh")"
   export STUB_PROFILE_SHA256
   printf '#!/bin/sh\necho Darwin\n' > "$bin/uname"
   # shellcheck disable=SC2016  # $* and $STUB_LOG belong to the generated stub.
@@ -1522,49 +1636,6 @@ printf 'stand-in profile\n' > "$out"
 EOF
   # shellcheck disable=SC2016  # $3 and $STUB_PROFILE_SHA256 belong to the generated stub.
   printf '#!/bin/sh\necho "$STUB_PROFILE_SHA256  $3"\n' > "$bin/shasum"
-  cat > "$bin/open" <<'EOF'
-#!/bin/sh
-echo "open $*" >> "$STUB_LOG"
-for arg do last="$arg"; done
-[ -f "$last" ] || echo "opened a missing file" >> "$STUB_LOG"
-basename "$last" .terminal >> "$STUB_TERMINAL_DIR/pending"
-echo "${STUB_TERMINAL_IMPORT_DELAY:-0}" > "$STUB_TERMINAL_DIR/delay"
-EOF
-  cat > "$bin/defaults" <<'EOF'
-#!/bin/sh
-dir="$STUB_TERMINAL_DIR"
-if [ "$1" = export ]; then
-  if [ -s "$dir/pending" ]; then
-    left="$(cat "$dir/delay")"
-    if [ "$left" -le 0 ]; then
-      cat "$dir/pending" >> "$dir/profiles"
-      : > "$dir/pending"
-    else
-      echo $((left - 1)) > "$dir/delay"
-    fi
-  fi
-  cat "$dir/profiles"
-  exit 0
-fi
-echo "defaults $*" >> "$STUB_LOG"
-for arg do last="$arg"; done
-grep -qxF "$last" "$dir/profiles" || echo "defaults written before $last was imported" >> "$STUB_LOG"
-case "$*" in *"${STUB_DEFAULTS_FAIL:-no failure}"*) exit 1 ;; esac
-EOF
-  cat > "$bin/plutil" <<'EOF'
-#!/bin/sh
-case "$1" in
-  -extract)
-    profiles="$(cat)"
-    printf '%s\n' "$profiles" | grep -qxF "${2#Window Settings.}" ;;
-  -convert) cat ;;
-  -replace)
-    for arg do last="$arg"; done
-    [ -f "$last" ] || { echo "plutil -replace on a missing file" >> "$STUB_LOG"; exit 1; }
-    echo "plutil -replace $2" >> "$STUB_LOG" ;;
-  *) exit 2 ;;
-esac
-EOF
   chmod +x "$bin/"*
 }
 
@@ -1663,6 +1734,23 @@ t_install_themes_rerun_finishes_an_interrupted_default_profile_setup(){
   assert_missing "$pending"
 }
 
+t_nerd_font_check_requires_a_font_file(){
+  use_home fonts
+  use_helpers "$ROOT"
+  local bin="$WORK/fonts-bin" fonts="$HOME/.local/share/fonts"
+  fresh_dir "$bin"
+  printf '#!/bin/sh\necho Linux\n' > "$bin/uname"
+  chmod +x "$bin/uname"
+  export PATH="$bin:$PATH"
+  mkdir -p "$fonts/MesloNerdFont"
+  : > "$fonts/MesloNerdFont.zip"
+  ln -s "$WORK/gone.ttf" "$fonts/MesloLGSNerdFont-Bold.ttf"
+  assert_status 1 has_nerd_font
+  : > "$WORK/MesloLGSNerdFont-Regular.ttf"
+  ln -s "$WORK/MesloLGSNerdFont-Regular.ttf" "$fonts/MesloLGSNerdFont-Regular.ttf"
+  assert_status 0 has_nerd_font
+}
+
 t_install_neovim_missing_is_a_warning_not_an_abort(){
   use_home no-nvim
   use_helpers "$ROOT"
@@ -1700,6 +1788,7 @@ main(){
   run "clean repo passes every mode" t_scan_clean_repo_passes_every_mode
   run "staged token is blocked and never printed" t_scan_blocks_a_staged_token_and_never_prints_it
   run "allow marker suppresses a deliberate match" t_scan_allow_marker_suppresses_a_deliberate_match
+  run "allow marker in a file name is not an exemption" t_scan_allow_marker_in_a_file_name_is_not_an_exemption
   run "netrc literal flagged, variable allowed" t_scan_netrc_flags_literal_passwords_not_variables
   run "netrc entry split across lines flagged in every mode" t_scan_flags_netrc_entries_split_across_lines
   run "forbidden filenames flagged, templates allowed" t_scan_flags_forbidden_filenames_but_not_templates
@@ -1729,7 +1818,7 @@ main(){
   run "goproxy netrc entry is not appended through a symlink" t_goproxy_netrc_is_not_appended_through_a_symlink
   run "setup secures .netrc on every platform" t_setup_secures_netrc_on_every_platform
   run "apt setup installs only missing tools, retries one at a time" t_apt_setup_installs_only_missing_tools_and_retries_one_at_a_time
-  run "brew bundle runs only when something is missing" t_macos_setup_runs_brew_bundle_only_when_something_is_missing
+  run "Homebrew installs only missing packages" t_macos_setup_installs_only_missing_packages
   run "preflight installs git/curl on Linux, points macOS to xcode" t_preflight_installs_missing_tools_on_linux_and_points_macos_to_xcode
   run "apt install without sudo access errors once, runs no apt" t_apt_install_reports_missing_sudo_access_without_running_apt
   printf '\nLocal wrappers\n'
@@ -1760,6 +1849,8 @@ main(){
   run "macOS bootstraps missing Homebrew and reuses it on rerun" t_install_bootstraps_homebrew_and_reuses_it_on_rerun
   run "Homebrew bootstrap failures stop the install" t_install_stops_when_homebrew_bootstrap_fails
   run "end to end, second run changes nothing" t_install_end_to_end_and_second_run_changes_nothing
+  run "macOS with everything present installs nothing, twice" t_install_on_macos_with_everything_present_installs_nothing
+  run "retired links into this clone are removed, others kept" t_install_removes_retired_links_into_this_clone_only
   run "clean legacy symlinks are migrated" t_install_migrates_clean_legacy_symlinks
   run "dirty legacy symlink is left alone" t_install_leaves_a_dirty_legacy_symlink_alone
   run "links owned by another clone are not repointed" t_install_never_repoints_links_owned_by_another_clone
@@ -1773,6 +1864,7 @@ main(){
   run "theme installer customizes the download, waits for the import, imports once" t_install_themes_customizes_the_download_waits_for_the_import_and_imports_once
   run "theme installer refuses a download that fails the pinned checksum" t_install_themes_refuses_a_download_that_does_not_match_the_pinned_checksum
   run "theme installer rerun finishes an interrupted default profile setup" t_install_themes_rerun_finishes_an_interrupted_default_profile_setup
+  run "font check needs an actual font file" t_nerd_font_check_requires_a_font_file
   run "missing Neovim is a warning, not an abort" t_install_neovim_missing_is_a_warning_not_an_abort
   run "a symlinked Neovim config is left alone" t_install_neovim_leaves_a_symlinked_config_alone
   printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
