@@ -1713,13 +1713,14 @@ t_nerd_font_check_requires_a_font_file(){
   fresh_dir "$bin"
   printf '#!/bin/sh\necho Linux\n' > "$bin/uname"
   chmod +x "$bin/uname"
+  export PATH="$bin:$PATH"
   mkdir -p "$fonts/MesloNerdFont"
   : > "$fonts/MesloNerdFont.zip"
   ln -s "$WORK/gone.ttf" "$fonts/MesloLGSNerdFont-Bold.ttf"
-  assert_status 1 env PATH="$bin:$PATH" bash -c 'source "$1"; has_nerd_font' _ "$ROOT/helpers.sh"
+  assert_status 1 has_nerd_font
   : > "$WORK/MesloLGSNerdFont-Regular.ttf"
   ln -s "$WORK/MesloLGSNerdFont-Regular.ttf" "$fonts/MesloLGSNerdFont-Regular.ttf"
-  assert_status 0 env PATH="$bin:$PATH" bash -c 'source "$1"; has_nerd_font' _ "$ROOT/helpers.sh"
+  assert_status 0 has_nerd_font
 }
 
 t_install_neovim_missing_is_a_warning_not_an_abort(){
