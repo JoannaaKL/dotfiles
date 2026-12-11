@@ -13,6 +13,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/install.sh"
 
 # Becomes the default and startup profile when it is first imported.
 TERMINAL_DEFAULT_PROFILE="Solarized Light"
+TERMINAL_IMPORT_TIMEOUT="${TERMINAL_IMPORT_TIMEOUT:-20}"
 
 install_zsh_themes(){
   section "Linking custom zsh themes"
@@ -32,6 +33,29 @@ terminal_has_profile(){
     | plutil -extract "Window Settings.$1" xml1 -o /dev/null - >/dev/null 2>&1
 }
 
+# open returns before Terminal has imported the file, so poll its preferences until the
+# profile shows up, for at most TERMINAL_IMPORT_TIMEOUT seconds.
+wait_for_terminal_profile(){
+  local waited=0
+  until terminal_has_profile "$1"; do
+    if (( waited >= TERMINAL_IMPORT_TIMEOUT )); then return 1; fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
+# Present from just before the default profile is imported until it has been made the
+# default, so a rerun finishes an interrupted setup but leaves a later choice of default alone.
+terminal_default_pending_file(){ printf '%s/dotfiles/terminal-default-pending' "${XDG_STATE_HOME:-$HOME/.local/state}"; }
+
+set_terminal_default_profile(){
+  local name="$1"
+  defaults write com.apple.Terminal "Default Window Settings" -string "$name" || return 1
+  defaults write com.apple.Terminal "Startup Window Settings" -string "$name" || return 1
+  rm -f "$(terminal_default_pending_file)" || return 1
+  log "Made $name the default Terminal profile (restart Terminal if new windows still use the old one)"
+}
+
 # Opening a .terminal file is Terminal's own import: it adds the profile and opens a window
 # with it. The file name must match the profile name inside it, as Terminal's export does.
 install_terminal_profiles(){
@@ -40,21 +64,30 @@ install_terminal_profiles(){
     log "Terminal profiles are for macOS Terminal; skipping"
     return 0
   fi
-  local profile name
+  local profile name pending
+  pending="$(terminal_default_pending_file)"
   for profile in "$SCRIPT_DIR"/themes/*.terminal; do
     if [[ ! -f "$profile" ]]; then continue; fi
     name="${profile##*/}"
     name="${name%.terminal}"
     if terminal_has_profile "$name"; then
       log "Terminal profile $name $ALREADY_INSTALLED_MSG"
-      continue
+    else
+      if [[ "$name" == "$TERMINAL_DEFAULT_PROFILE" ]]; then
+        if ! { mkdir -p "$(dirname "$pending")" && : > "$pending"; }; then
+          err "Could not create $pending"
+          return 1
+        fi
+      fi
+      open -a Terminal "$profile" || { err "Terminal could not open $profile"; return 1; }
+      if ! wait_for_terminal_profile "$name"; then
+        err "Terminal has not imported $name after ${TERMINAL_IMPORT_TIMEOUT}s; check Terminal, then re-run install-themes.sh"
+        return 1
+      fi
+      log "Imported Terminal profile $name"
     fi
-    open -a Terminal "$profile"
-    log "Imported Terminal profile $name"
-    if [[ "$name" == "$TERMINAL_DEFAULT_PROFILE" ]]; then
-      defaults write com.apple.Terminal "Default Window Settings" -string "$name"
-      defaults write com.apple.Terminal "Startup Window Settings" -string "$name"
-      log "Made $name the default Terminal profile (restart Terminal if new windows still use the old one)"
+    if [[ "$name" == "$TERMINAL_DEFAULT_PROFILE" && -f "$pending" ]]; then
+      set_terminal_default_profile "$name" || { err "Could not make $name the default Terminal profile"; return 1; }
     fi
   done
 }
