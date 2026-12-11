@@ -28,7 +28,9 @@ git(){ command git -c color.ui=never -c color.grep=never -c grep.column=false -c
 ALLOW_MARKER="scan-secrets:allow"
 FINDINGS=0
 SEEN=$'\n'
+MODE=""
 PATH_FILE=""
+NAMES=""
 
 # label@@extended regex. A label starting with "i:" matches case-insensitively.
 read -r -d '' SECRET_RULES <<'EOF' || true
@@ -74,66 +76,73 @@ report(){
   FINDINGS=$((FINDINGS + 1))
 }
 
-# hit_content <hit> <cut fields>: the matched text, without the location fields.
-hit_content(){ printf '%s' "$1" | cut -d: -f"$(( ${2##*[,-]} + 1 ))-"; }
-
-# hit_location <hit> <cut fields>: "file:line", or "<short sha> file:line" for a commit.
-hit_location(){
-  local location
-  location="$(printf '%s' "$1" | cut -d: -f"$2")"
-  if [[ "$2" == 1-3 ]]; then location="${location:0:8} ${location#*:}"; fi
-  printf '%s' "$location"
-}
-
-# search <grep args...>: git grep, or grep on PATH_FILE (--path), whose name is kept out of the output.
-search(){
-  if [[ -n "$PATH_FILE" ]]; then grep "$@" -- "$PATH_FILE"; else git grep "$@"; fi
-}
-
-# scan_rule <label> <regex> <cut fields> [search args...]: status 1 is no match, above 1 an error.
+# report_lines <location> <label> <command...>: the command prints "line:text" with no file name,
+# so a name containing ':' or the allow marker never mixes with the text. Status 1 is no match.
 # Binary files are searched as text (-a) so a credential cannot hide in one; tr drops NUL bytes.
-scan_rule(){
-  local label="$1" regex="$2" fields="$3" flags="-naE" out hit rc=0
-  shift 3
-  case "$label" in i:*) flags="-naEi"; label="${label#i:}" ;; esac
-  out="$(search "$flags" -e "$regex" "$@" 2>/dev/null | tr -d '\0')" || rc=$?
+report_lines(){
+  local location="$1" label="$2" out hit rc=0
+  shift 2
+  out="$("$@" 2>/dev/null | tr -d '\0')" || rc=$?
   case "$rc" in
     0) ;;
     1) return 0 ;;
     *) fail_scan "search failed for rule '$label' (invalid pattern, unreadable file or git error)" ;;
   esac
   while IFS= read -r hit; do
-    if [[ "$(hit_content "$hit" "$fields")" == *"$ALLOW_MARKER"* ]]; then continue; fi
-    report "${PATH_FILE:+$PATH_FILE:}$(hit_location "$hit" "$fields")" "$label"
+    if [[ "${hit#*:}" == *"$ALLOW_MARKER"* ]]; then continue; fi
+    report "$location:${hit%%:*}" "$label"
   done <<< "$out"
 }
 
-# scan_netrc_split <cut fields> [git grep args...]: --all-match keeps files with all three tokens.
-scan_netrc_split(){
-  local fields="$1" out hit content rc=0
-  shift
-  out="$(git grep -naE --all-match -e "$NETRC_MACHINE" -e "$NETRC_LOGIN" -e "$NETRC_PASSWORD" "$@" 2>/dev/null | tr -d '\0')" || rc=$?
+# report_files <label> <line flags> <line regex> <git grep args...>: git grep -lz names the
+# matching files ("<rev>:<path>" in history), then each file's lines are searched on their own.
+report_files(){
+  local label="$1" flags="$2" regex="$3" name scope location rc=0
+  shift 3
+  git grep -lz "$@" > "$NAMES" 2>/dev/null || rc=$?
   case "$rc" in
     0) ;;
     1) return 0 ;;
-    *) fail_scan "git grep failed for rule 'netrc-password' (invalid pattern or git error)" ;;
+    *) fail_scan "git grep failed for rule '$label' (invalid pattern or git error)" ;;
   esac
-  while IFS= read -r hit; do
-    content="$(hit_content "$hit" "$fields")"
-    if [[ "$content" == *"$ALLOW_MARKER"* ]]; then continue; fi
-    if grep -qE -e "$NETRC_PASSWORD" <<< "$content"; then
-      report "$(hit_location "$hit" "$fields")" netrc-password
-    fi
-  done <<< "$out"
+  while IFS= read -r -d '' name; do
+    case "$MODE" in
+      history) scope="${name%%:*}"; name="${name#*:}"; location="${scope:0:8} $name" ;;
+      staged)  scope=--cached; location="$name" ;;
+      *)       scope=""; location="$name" ;;
+    esac
+    report_lines "$location" "$label" git grep -hn "$flags" -e "$regex" ${scope:+"$scope"} -- ":(literal)$name"
+  done < "$NAMES"
 }
 
-# apply_rules <rules> <cut fields> [git grep args...]
-apply_rules(){
-  local rules="$1" fields="$2" line
+# scan_rule <label> <regex> [git grep args...]
+scan_rule(){
+  local label="$1" regex="$2" flags="-aE"
   shift 2
+  case "$label" in i:*) flags="-aEi"; label="${label#i:}" ;; esac
+  if [[ "$MODE" == path ]]; then
+    report_lines "$PATH_FILE" "$label" grep -n "$flags" -e "$regex" -- "$PATH_FILE"
+  else
+    report_files "$label" "$flags" "$regex" "$flags" -e "$regex" "$@"
+  fi
+}
+
+# scan_netrc_split [git grep args...]: only files with all three tokens.
+scan_netrc_split(){
+  if [[ "$MODE" != path ]]; then
+    report_files netrc-password -aE "$NETRC_PASSWORD" -aE --all-match -e "$NETRC_MACHINE" -e "$NETRC_LOGIN" -e "$NETRC_PASSWORD" "$@"
+  elif file_matches "$NETRC_MACHINE" "$PATH_FILE" && file_matches "$NETRC_LOGIN" "$PATH_FILE"; then
+    report_lines "$PATH_FILE" netrc-password grep -naE -e "$NETRC_PASSWORD" -- "$PATH_FILE"
+  fi
+}
+
+# apply_rules <rules> [git grep args...]
+apply_rules(){
+  local rules="$1" line
+  shift
   while IFS= read -r line; do
     if [[ -z "$line" ]]; then continue; fi
-    scan_rule "${line%%@@*}" "${line#*@@}" "$fields" "$@"
+    scan_rule "${line%%@@*}" "${line#*@@}" "$@"
   done <<< "$rules"
 }
 
@@ -178,10 +187,10 @@ check_paths_from(){
 
 # scan_tree [--cached]: the working tree, or the whole index (what a commit will contain).
 scan_tree(){
-  apply_rules "$SECRET_RULES" 1,2 "$@"
-  scan_netrc_split 1,2 "$@"
-  apply_rules "$HYGIENE_RULES" 1,2 "$@"
-  apply_rules "$(denylist_rules)" 1,2 "$@"
+  apply_rules "$SECRET_RULES" "$@"
+  scan_netrc_split "$@"
+  apply_rules "$HYGIENE_RULES" "$@"
+  apply_rules "$(denylist_rules)" "$@"
   check_paths_from git ls-files -z
 }
 scan_tracked(){ scan_tree; }
@@ -189,9 +198,9 @@ scan_staged(){ scan_tree --cached; }
 
 # Snapshots, not diffs, so merges and renames are covered.
 scan_commit_chunk(){
-  apply_rules "$SECRET_RULES" 1-3 "$@"
-  scan_netrc_split 1-3 "$@"
-  apply_rules "$(denylist_rules)" 1-3 "$@"
+  apply_rules "$SECRET_RULES" "$@"
+  scan_netrc_split "$@"
+  apply_rules "$(denylist_rules)" "$@"
 }
 
 scan_history(){
@@ -218,36 +227,18 @@ file_matches(){
   esac
 }
 
-# scan_netrc_split_file <file>: the --path counterpart of scan_netrc_split.
-scan_netrc_split_file(){
-  local file="$1" out hit rc=0
-  if ! file_matches "$NETRC_MACHINE" "$file" || ! file_matches "$NETRC_LOGIN" "$file"; then return 0; fi
-  out="$(grep -naE -e "$NETRC_PASSWORD" -- "$file" 2>/dev/null | tr -d '\0')" || rc=$?
-  case "$rc" in
-    0) ;;
-    1) return 0 ;;
-    *) fail_scan "grep failed for rule 'netrc-password' on $file" ;;
-  esac
-  while IFS= read -r hit; do
-    if [[ "$hit" == *"$ALLOW_MARKER"* ]]; then continue; fi
-    report "$file:${hit%%:*}" netrc-password
-  done <<< "$out"
-}
-
 scan_paths(){
-  local file
-  for file in "$@"; do
-    [[ -f "$file" ]] || continue
-    PATH_FILE="$file"
-    apply_rules "$SECRET_RULES" 1
-    scan_netrc_split_file "$file"
+  for PATH_FILE in "$@"; do
+    [[ -f "$PATH_FILE" ]] || continue
+    apply_rules "$SECRET_RULES"
+    scan_netrc_split
   done
-  PATH_FILE=""
 }
 
 main(){
   local mode="${1:---tracked}" top denylist
   if (( $# > 0 )); then shift; fi
+  MODE="${mode#--}"
   case "$mode" in
     -h|--help) usage; exit 0 ;;
     --path)
@@ -261,7 +252,9 @@ main(){
       if [[ -n "${SCAN_SECRETS_DENYLIST:-}" && ! -e "$denylist" ]]; then fail_scan "SCAN_SECRETS_DENYLIST points at $denylist, which does not exist"; fi
       if [[ -e "$denylist" && ! -r "$denylist" ]]; then fail_scan "cannot read the denylist $denylist"; fi
       cd "$top"
-      "scan_${mode#--}" "$@"
+      NAMES="$(mktemp)" || fail_scan "could not create a temporary file"
+      trap 'rm -f "$NAMES"' EXIT
+      "scan_$MODE" "$@"
       ;;
     *) usage >&2; exit 2 ;;
   esac

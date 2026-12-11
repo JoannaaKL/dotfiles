@@ -226,6 +226,24 @@ t_scan_allow_marker_suppresses_a_deliberate_match(){
   ./scan-secrets.sh --staged
 }
 
+t_scan_allow_marker_in_a_file_name_is_not_an_exemption(){
+  new_repo "$WORK/s3b"
+  cd "$WORK/s3b"
+  local name="p:scan-secrets:allow/t.txt" out
+  mkdir "p:scan-secrets:allow"
+  printf 'T=%s\n' "$(fake_token)" > "$name"
+  git add -A
+  out="$(./scan-secrets.sh --staged 2>&1 || true)"
+  assert_contains "$out" "$name:1 [github-token]"
+  git commit -q -m "add token"
+  out="$(./scan-secrets.sh --tracked 2>&1 || true)"
+  assert_contains "$out" "$name:1 [github-token]"
+  out="$(./scan-secrets.sh --history HEAD 2>&1 || true)"
+  assert_contains "$out" "$(git rev-parse --short=8 HEAD) $name:1 [github-token]"
+  out="$(./scan-secrets.sh --path "$name" 2>&1 || true)"
+  assert_contains "$out" "$name:1 [github-token]"
+}
+
 t_scan_netrc_flags_literal_passwords_not_variables(){
   new_repo "$WORK/s4"
   cd "$WORK/s4"
@@ -345,10 +363,6 @@ t_scan_path_mode_uses_credential_rules_only(){
   printf 'export PATH=/Users/%s/bin\n' someone > private.txt
   assert_status 1 "$ROOT/scan-secrets.sh" --path secret.txt
   assert_status 0 "$ROOT/scan-secrets.sh" --path private.txt
-  mkdir "x:scan-secrets:allow"
-  cp secret.txt "x:scan-secrets:allow/secret.txt"
-  assert_status 1 "$ROOT/scan-secrets.sh" --path "x:scan-secrets:allow/secret.txt"
-  assert_contains "$("$ROOT/scan-secrets.sh" --path "x:scan-secrets:allow/secret.txt" 2>&1)" "x:scan-secrets:allow/secret.txt:1 [github-token]"
 }
 
 t_scan_covers_jwt_bearer_and_azure_ids(){
@@ -1774,6 +1788,7 @@ main(){
   run "clean repo passes every mode" t_scan_clean_repo_passes_every_mode
   run "staged token is blocked and never printed" t_scan_blocks_a_staged_token_and_never_prints_it
   run "allow marker suppresses a deliberate match" t_scan_allow_marker_suppresses_a_deliberate_match
+  run "allow marker in a file name is not an exemption" t_scan_allow_marker_in_a_file_name_is_not_an_exemption
   run "netrc literal flagged, variable allowed" t_scan_netrc_flags_literal_passwords_not_variables
   run "netrc entry split across lines flagged in every mode" t_scan_flags_netrc_entries_split_across_lines
   run "forbidden filenames flagged, templates allowed" t_scan_flags_forbidden_filenames_but_not_templates
