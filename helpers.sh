@@ -5,8 +5,6 @@
 # bash 3.2 and Linux.
 
 ALREADY_INSTALLED_MSG="is already installed"
-# shellcheck disable=SC2034  # Read by install.sh and doctor.sh.
-GIT_EMAIL_HINT='git config --global user.email "you@example.com"'
 
 log(){ printf "\033[1;34m[dotfiles]\033[0m %s\n" "$*"; }
 warn(){ printf "\033[1;33m[warn]\033[0m %s\n" "$*"; }
@@ -97,6 +95,16 @@ require_tools(){
 }
 
 has_git_email(){ git config --global --includes --get user.email >/dev/null 2>&1; }
+
+# Through a legacy ~/.gitconfig symlink, git config --global would write into the public clone.
+git_email_hint(){
+  local cmd='git config --global user.email "you@example.com"'
+  if [[ -L "$HOME/.gitconfig" ]]; then
+    printf 'once ~/.gitconfig is a local file (run install.sh), set it with: %s' "$cmd"
+  else
+    printf 'set it locally with: %s' "$cmd"
+  fi
+}
 
 has_nerd_font(){
   local dir dirs=("$HOME/.local/share/fonts")

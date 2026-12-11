@@ -40,7 +40,7 @@ check_tools(){
       caution "$bin not found (run install.sh)"
     fi
   done
-  if has_git_email; then pass "git user.email is set"; else caution "git user.email is not set, so git refuses to commit: $GIT_EMAIL_HINT"; fi
+  if has_git_email; then pass "git user.email is set"; else caution "git user.email is not set, so git refuses to commit; $(git_email_hint)"; fi
 }
 
 symlink_target_is_dirty(){

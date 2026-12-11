@@ -53,12 +53,7 @@ wrap_local_files(){
 
 # The shared .gitconfig has no email and sets user.useConfigOnly, so each machine sets its own.
 warn_missing_git_email(){
-  if has_git_email; then return 0; fi
-  if [[ -L "$HOME/.gitconfig" ]]; then
-    warn "git has no user.email. Once ~/.gitconfig is a local file (see above), set it with: $GIT_EMAIL_HINT"
-  else
-    warn "git has no user.email and will not guess one; set it on this machine with: $GIT_EMAIL_HINT"
-  fi
+  has_git_email || warn "git has no user.email and will not guess one; $(git_email_hint)"
 }
 
 install_fonts(){
