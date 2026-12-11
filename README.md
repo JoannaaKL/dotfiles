@@ -10,9 +10,12 @@ when replacement is needed.
 
 ## Install
 
-You need `git` to clone the repo. On macOS, install [Homebrew](https://brew.sh/)
-first. On Linux and Codespaces, the installer uses `apt-get` and installs `curl`
-if it is missing.
+You need `git` to clone the repo. On a fresh Mac, run `xcode-select --install`
+first if Git is not usable yet. Run `install.sh` from a terminal: it installs
+[Homebrew](https://brew.sh/) if missing and continues with the Brewfile.
+Homebrew's installer may ask for confirmation or an administrator password.
+On Linux and Codespaces, the installer uses `apt-get` and installs `curl` if
+it is missing.
 It installs only the tools that are missing, from the Brewfile on macOS and
 from the list in `helpers.sh` on Linux. Tools already installed are not
 upgraded, but installing a missing one can update packages it depends on.
