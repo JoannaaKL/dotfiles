@@ -148,6 +148,24 @@ install_spaceship(){
   log "Spaceship theme ready"
 }
 
+install_homebrew() (
+  log "Installing Homebrew (its installer may prompt for confirmation or an administrator password)"
+  installer="$(mktemp)" || {
+    err "Could not create a temporary file for the Homebrew installer"
+    exit 1
+  }
+  trap 'rm -f "$installer"' EXIT
+  curl -q -fsSL --proto '=https' --proto-redir '=https' -o "$installer" \
+    https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh || {
+    err "Could not download the Homebrew installer; check your connection and re-run ./install.sh"
+    exit 1
+  }
+  /bin/bash "$installer" || {
+    err "Homebrew installation failed; resolve the error above and re-run ./install.sh"
+    exit 1
+  }
+)
+
 preflight(){
   section "Preflight checks"
   local c
@@ -163,7 +181,10 @@ preflight(){
       exit 1
     fi
   done
-  if is_macos; then require_homebrew || exit 1; fi
+  if is_macos && ! init_homebrew; then
+    install_homebrew || exit 1
+    require_homebrew || exit 1
+  fi
   log "Preflight OK"
 }
 
