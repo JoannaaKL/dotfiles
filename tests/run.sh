@@ -1492,6 +1492,69 @@ t_spaceship_incomplete_directory_is_moved_aside_and_the_theme_is_linked(){
   assert_eq "$(find "$themes" -maxdepth 1 -name 'spaceship-prompt.partial.*' | wc -l | tr -d ' ')" 1
 }
 
+# make_terminal_stubs <dir>: a macOS uname, and open/defaults/plutil backed by the profile
+# names in $STUB_TERMINAL_PROFILES, so the real Terminal is never touched.
+make_terminal_stubs(){
+  local bin="$1"
+  mkdir -p "$bin"
+  printf '#!/bin/sh\necho Darwin\n' > "$bin/uname"
+  cat > "$bin/open" <<'EOF'
+#!/bin/sh
+echo "open $*" >> "$STUB_LOG"
+for arg do last="$arg"; done
+basename "$last" .terminal >> "$STUB_TERMINAL_PROFILES"
+EOF
+  cat > "$bin/defaults" <<'EOF'
+#!/bin/sh
+case "$1" in
+  export) cat "$STUB_TERMINAL_PROFILES" ;;
+  *) echo "defaults $*" >> "$STUB_LOG" ;;
+esac
+EOF
+  cat > "$bin/plutil" <<'EOF'
+#!/bin/sh
+[ "$1" = -extract ] || exit 2
+profiles="$(cat)"
+printf '%s\n' "$profiles" | grep -qxF "${2#Window Settings.}"
+EOF
+  chmod +x "$bin/"*
+}
+
+t_install_themes_links_zsh_themes_and_a_second_run_changes_nothing(){
+  prepare_install_home themes
+  local clone="$HOME/dotfiles" bin="$WORK/themes-linux-bin" out before
+  copy_repo "$clone"
+  mkdir -p "$bin"
+  printf '#!/bin/sh\necho Linux\n' > "$bin/uname"
+  chmod +x "$bin/uname"
+  out="$(PATH="$bin:$PATH" "$clone/install-themes.sh" 2>&1)" || { printf '%s\n' "$out"; return 1; }
+  assert_eq "$(readlink "$HOME/.oh-my-zsh/custom/themes/robbyrussell-joanna.zsh-theme")" "$clone/themes/robbyrussell-joanna.zsh-theme"
+  assert_symlink "$HOME/.oh-my-zsh/custom/themes/spaceship.zsh-theme"
+  assert_contains "$out" "Terminal profiles are for macOS Terminal; skipping"
+  before="$(tree_state)"
+  PATH="$bin:$PATH" "$clone/install-themes.sh" >/dev/null 2>&1
+  assert_eq "$(tree_state)" "$before"
+}
+
+t_install_themes_imports_a_missing_terminal_profile_once(){
+  prepare_install_home themes-macos
+  local clone="$HOME/dotfiles" bin="$WORK/themes-macos-bin" out
+  copy_repo "$clone"
+  make_terminal_stubs "$bin"
+  export STUB_TERMINAL_PROFILES="$WORK/terminal-profiles"
+  printf 'Basic\n' > "$STUB_TERMINAL_PROFILES"
+  : > "$STUB_LOG"
+  out="$(PATH="$bin:$PATH" "$clone/install-themes.sh" 2>&1)" || { printf '%s\n' "$out"; return 1; }
+  assert_contains "$out" "Imported Terminal profile Solarized Light"
+  assert_eq "$(grep -cxF "open -a Terminal $clone/themes/Solarized Light.terminal" "$STUB_LOG")" 1
+  assert_file_has "$STUB_LOG" "Default Window Settings -string Solarized Light"
+  assert_file_has "$STUB_LOG" "Startup Window Settings -string Solarized Light"
+  : > "$STUB_LOG"
+  out="$(PATH="$bin:$PATH" "$clone/install-themes.sh" 2>&1)" || { printf '%s\n' "$out"; return 1; }
+  assert_contains "$out" "Terminal profile Solarized Light is already installed"
+  assert_empty "$(cat "$STUB_LOG")"
+}
+
 t_install_neovim_missing_is_a_warning_not_an_abort(){
   use_home no-nvim
   use_helpers "$ROOT"
@@ -1598,6 +1661,8 @@ main(){
   run "apt failures warn instead of aborting" t_apt_setup_warns_instead_of_aborting_when_apt_fails
   run "partial Oh My Zsh directory is repaired" t_oh_my_zsh_partial_directory_is_repaired_keeping_custom_content
   run "incomplete Spaceship directory moved aside, theme linked" t_spaceship_incomplete_directory_is_moved_aside_and_the_theme_is_linked
+  run "theme installer links zsh themes, second run changes nothing" t_install_themes_links_zsh_themes_and_a_second_run_changes_nothing
+  run "theme installer imports a missing Terminal profile once" t_install_themes_imports_a_missing_terminal_profile_once
   run "missing Neovim is a warning, not an abort" t_install_neovim_missing_is_a_warning_not_an_abort
   run "a symlinked Neovim config is left alone" t_install_neovim_leaves_a_symlinked_config_alone
   printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
