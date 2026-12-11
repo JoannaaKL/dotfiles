@@ -232,7 +232,7 @@ has_managed_block(){
 }
 
 # managed_block_target <kind> <file>: the shared file the block loads, with $HOME and ~
-# expanded, or nothing when it cannot be read.
+# expanded, or nothing when it cannot be read or is commented out.
 managed_block_target(){
   local kind="$1" file="$2" lead ref
   # shellcheck disable=SC2016,SC2088  # The block stores a literal $HOME or ~.
@@ -245,6 +245,7 @@ managed_block_target(){
   ref="$(LEAD="$lead" awk -v begin="$WRAPPER_BEGIN" -v end="$WRAPPER_END" '
     $0 == begin { inside = 1; next }
     $0 == end   { inside = 0 }
+    inside && /^[[:space:]]*[#;]/ { next }
     inside && (i = index($0, ENVIRON["LEAD"])) {
       rest = substr($0, i + length(ENVIRON["LEAD"]))
       j = index(rest, "\"")

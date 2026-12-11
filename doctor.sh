@@ -80,6 +80,8 @@ check_links(){
       loaded="$(managed_block_target "$kind" "$target")" || loaded=""
       if ! has_managed_block "$target"; then
         caution "$target has no managed block (run install.sh)"
+      elif [[ -z "$loaded" ]]; then
+        caution "the managed block in $target does not load $name (run install.sh to refresh it)"
       elif [[ "$loaded" -ef "$SCRIPT_DIR/$name" ]]; then
         pass "$target loads $name from this clone"
       elif [[ -n "$loaded" && -f "$loaded" ]]; then

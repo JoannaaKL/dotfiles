@@ -1281,6 +1281,14 @@ t_doctor_tells_another_live_clone_from_a_gone_one(){
   rm -rf "$HOME/other-clone"
   out="$("$ROOT/doctor.sh" 2>&1 || true)"
   assert_contains "$out" "a clone that is gone"
+  use_helpers "$ROOT"
+  DOTFILES_FORCE=1 wrap_local_file .zshrc zsh >/dev/null 2>&1
+  out="$("$ROOT/doctor.sh" 2>&1 || true)"
+  assert_contains "$out" "$HOME/.zshrc loads .zshrc from this clone"
+  awk '{ if (index($0, "if [[ -r")) print "# " $0; else print }' "$HOME/.zshrc" > "$HOME/.zshrc.new"
+  mv "$HOME/.zshrc.new" "$HOME/.zshrc"
+  out="$("$ROOT/doctor.sh" 2>&1 || true)"
+  assert_contains "$out" "does not load .zshrc"
 }
 
 # ------------- Installer -------------
