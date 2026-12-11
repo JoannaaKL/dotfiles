@@ -4,21 +4,20 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/JoannaaKL/dotfiles/badge)](https://scorecard.dev/viewer/?uri=github.com/JoannaaKL/dotfiles)
 
 Workstation and Codespaces setup for macOS and Linux. The installer configures
-Zsh, Git, tmux, Neovim, and command-line tools from the [Brewfile](Brewfile).
-It is designed to be rerun: existing files are preserved, with backups made
-when replacement is needed.
+Zsh, Git, tmux, Neovim, and the command-line tools listed in
+[`helpers.sh`](helpers.sh) (`DEPENDENCIES`). It is safe to rerun: anything
+already installed is left alone, and existing files are backed up before
+they are replaced.
 
 ## Install
 
 You need `git` to clone the repo. On a fresh Mac, run `xcode-select --install`
 first if Git is not usable yet. Run `install.sh` from a terminal: it installs
-[Homebrew](https://brew.sh/) if missing and continues with the Brewfile.
+[Homebrew](https://brew.sh/) if missing.
 Homebrew's installer may ask for confirmation or an administrator password.
-On Linux and Codespaces, the installer uses `apt-get` and installs `curl` if
-it is missing.
-It installs only the tools that are missing, from the Brewfile on macOS and
-from the list in `helpers.sh` on Linux. Tools already installed are not
-upgraded, but installing a missing one can update packages it depends on.
+On Linux and Codespaces, the installer uses `apt-get`. Only missing tools are
+installed (Homebrew on macOS, apt on Linux); installing one can update
+packages it depends on.
 
 ```bash
 git clone https://github.com/JoannaaKL/dotfiles.git ~/dotfiles
@@ -26,9 +25,17 @@ git clone https://github.com/JoannaaKL/dotfiles.git ~/dotfiles
 source ~/.zshrc
 ```
 
-The installer sets up packages, Oh My Zsh and the Spaceship prompt, shared
+The installer sets up packages, the Meslo Nerd Font, Oh My Zsh and the
+Spaceship prompt, the Solarized Light Terminal profile on macOS, shared
 configuration links, and local shell and Git config files. It also enables this
 clone's Git hooks unless custom hooks are already configured.
+
+The shared `.gitconfig` has no email. Set yours on each machine (it goes to
+the local `~/.gitconfig`):
+
+```bash
+git config --global user.email "you@example.com"
+```
 
 ## Local configuration and safety
 
@@ -66,25 +73,6 @@ configuration; `./doctor.sh --fix` tightens credential-file permissions.
 | `./doctor.sh` | Check local tools, permissions, and configuration |
 | `./install-themes.sh` | Install only the themes: Oh My Zsh's bundled themes, Spaceship, and (macOS) the [Solarized Light](https://github.com/tomislav/osx-terminal.app-colors-solarized) Terminal profile, downloaded at a pinned commit, checksum-verified, given personal font and cursor settings, and made the default when first imported |
 | `./snapshot-private.sh` | Back up eligible local settings for a new machine |
-| `./export_codespace_cfg` | Export Codespaces SSH entries to `~/.ssh/config` |
-| `./clean-codespaces.sh --dry-run` | Preview stale Codespaces cleanup |
-
-`./install.sh` also links the `pr-review`, `pr-address-feedback`,
-`pr-review-loop`, and `catchup` commands and their Copilot skills.
-
-## Multi-model PR review
-
-In a Copilot app session, ask: `Use the multi-model-pr-loop skill on <PR URL>`.
-Or run the standalone command:
-
-```bash
-pr-review-loop <pr-url> [max-iters]
-```
-
-The loop uses the standalone `copilot` CLI, `gh`, Node.js, `git`, and `jq`.
-It stops at PASS or the iteration limit (6 by default); fixes remain local and
-are not pushed. See the [PR review commands guide](.local/bin/README-pr-review.md)
-for options and details.
 
 ## Checks
 

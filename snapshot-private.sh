@@ -10,7 +10,7 @@
 #   ./snapshot-private.sh [--dry-run] [--with-skills]
 #
 #   --dry-run      show what would be copied
-#   --with-skills  also copy ~/.copilot/skills directories this repo does not track
+#   --with-skills  also copy ~/.copilot/skills
 #
 # Only files that pass the credential rules of scan-secrets.sh are copied. Symlinks are skipped,
 # and nothing is written through a symlink inside the overlay. Keys, tokens and password
@@ -31,9 +31,7 @@ COPIED=0
 SKIPPED=0
 COPIED_RELS=()
 
-# Paths relative to $HOME. Add your own here if you need more. The denylist holds private
-# patterns (internal hostnames) that scan-secrets.sh checks for, so it is carried along: a new
-# Mac without it would silently stop checking for them.
+# Paths relative to $HOME. The denylist is carried along so a new Mac keeps checking for it.
 SNAPSHOT_FILES=(
   .zshrc
   .zshrc.local
@@ -47,11 +45,8 @@ SNAPSHOT_FILES=(
   .config/dotfiles/denylist
 )
 
-usage(){ awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "${BASH_SOURCE[0]}"; }
-
-# inside_repo <path> <repository>: true when the path is the repository or below it. Directories
-# are compared with -ef (same device and inode), because on a case-insensitive volume, the macOS
-# default, a differently cased spelling of the same path is not the same string.
+# inside_repo <path> <repository>: compared with -ef because on a case-insensitive volume (the
+# macOS default) a differently cased path is the same directory.
 inside_repo(){
   local candidate="$1" repository="$2"
   while :; do
@@ -69,8 +64,7 @@ copy_if_clean(){
     SKIPPED=$((SKIPPED + 1))
     return 0
   fi
-  # cp follows a symlink at the destination or in its parents, which could write this
-  # machine's files into a public checkout or over an unrelated file.
+  # cp would follow a symlink at the destination or in its parents.
   if link="$(symlink_below "$DEST" "${dest_file#"$DEST"/}")"; then
     warn "Skipping $source_file: $link is a symlink, so the copy could land outside the overlay"
     SKIPPED=$((SKIPPED + 1))
@@ -95,10 +89,8 @@ copy_if_clean(){
   COPIED=$((COPIED + 1))
 }
 
-# unignore_copied: a global ignore file (the one this repo ships lists .zshrc.local) would make
-# a plain "git add -A" in the overlay skip files that were just copied, and a wiped Mac would
-# lose them. An exception per file in the overlay's own .gitignore outranks core.excludesFile
-# and travels with the repository. A symlinked .gitignore is never written through.
+# A global ignore file (this repo's lists .zshrc.local) would make "git add -A" in the overlay
+# skip copied files; an exception in the overlay's own .gitignore outranks it.
 unignore_copied(){
   local rel rc ignore_file="$DEST/.gitignore"
   (( ${#COPIED_RELS[@]} > 0 )) || return 0
@@ -118,8 +110,7 @@ unignore_copied(){
       printf '# Written by snapshot-private.sh: a global ignore file must not hide files this overlay carries.\n' > "$ignore_file"
     fi
     if ! grep -qxF "!/$rel" "$ignore_file"; then
-      # An existing file may not end in a newline; appending would glue the exception onto its last rule.
-      if [[ -s "$ignore_file" && -n "$(tail -c 1 "$ignore_file")" ]]; then printf '\n' >> "$ignore_file"; fi
+      ensure_trailing_newline "$ignore_file"
       printf '!/%s\n' "$rel" >> "$ignore_file"
     fi
     rc=0
@@ -132,7 +123,7 @@ unignore_copied(){
   done
 }
 
-# refreshed <path relative to the overlay>: this run copied it, or with --dry-run would have.
+# refreshed <path relative to the overlay>: this run copied it (or would, with --dry-run).
 refreshed(){
   local want="$1" rel
   (( ${#COPIED_RELS[@]} > 0 )) || return 1
@@ -142,9 +133,7 @@ refreshed(){
   return 1
 }
 
-# report_stale: the snapshot only adds and updates files, so an overlay file whose source is
-# gone, became a symlink or was skipped above would be restored onto the next Mac as it was.
-# It is listed and never deleted, because the overlay may hold the only other copy.
+# Overlay files this run did not refresh are listed, never deleted: the overlay may hold the only copy.
 report_stale(){
   local rel file
   for rel in "${SNAPSHOT_FILES[@]}"; do
@@ -171,12 +160,10 @@ snapshot_files(){
 }
 
 snapshot_skills(){
-  local skills_dir="$HOME/.copilot/skills" skill name file
+  local skills_dir="$HOME/.copilot/skills" skill file
   [[ -d "$skills_dir" ]] || return 0
   for skill in "$skills_dir"/*/; do
     [[ -d "$skill" ]] || continue
-    name="$(basename "$skill")"
-    if [[ -d "$SCRIPT_DIR/.copilot/skills/$name" ]]; then continue; fi
     while IFS= read -r -d '' file; do
       copy_if_clean "$file" "$DEST/home/.copilot/skills/${file#"$skills_dir"/}"
     done < <(find "$skill" -type f -print0)
@@ -184,7 +171,7 @@ snapshot_skills(){
 }
 
 snapshot_brewfile(){
-  command -v brew >/dev/null 2>&1 || return 0
+  has_command brew || return 0
   if [[ -L "$DEST/Brewfile" ]]; then
     warn "Skipping the Brewfile: $DEST/Brewfile is a symlink, so the dump could overwrite its target"
     return 0
@@ -203,8 +190,8 @@ main(){
     case "$arg" in
       --dry-run)     DRY_RUN=1 ;;
       --with-skills) WITH_SKILLS=1 ;;
-      -h|--help)     usage; exit 0 ;;
-      *)             usage >&2; exit 2 ;;
+      -h|--help)     print_usage; exit 0 ;;
+      *)             print_usage >&2; exit 2 ;;
     esac
   done
   init_homebrew || true

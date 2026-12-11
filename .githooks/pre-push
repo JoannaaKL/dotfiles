@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Scans the commits a push would publish, so merge commits (which skip pre-commit) and a secret
-# added then removed within the push are covered. For an existing remote ref the boundary is the
-# SHA the remote advertised, not a local remote-tracking ref, which can be stale. A new ref, or a
-# boundary this clone does not have, scans the full history of what is being pushed.
+# Scans every commit a push publishes, merges included. The boundary is the SHA the remote
+# advertised (a tracking ref can be stale); without one, the full history being pushed.
 set -euo pipefail
 
 scanner="$(git rev-parse --show-toplevel)/scan-secrets.sh"
