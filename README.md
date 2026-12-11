@@ -64,6 +64,7 @@ configuration; `./doctor.sh --fix` tightens credential-file permissions.
 | Command | Purpose |
 |---|---|
 | `./doctor.sh` | Check local tools, permissions, and configuration |
+| `./install-themes.sh` | Install only the themes: Oh My Zsh's bundled themes, Spaceship, and (macOS) the [Solarized Light](https://github.com/tomislav/osx-terminal.app-colors-solarized) Terminal profile, downloaded at a pinned commit, checksum-verified, given personal font and cursor settings, and made the default when first imported |
 | `./snapshot-private.sh` | Back up eligible local settings for a new machine |
 | `./export_codespace_cfg` | Export Codespaces SSH entries to `~/.ssh/config` |
 | `./clean-codespaces.sh --dry-run` | Preview stale Codespaces cleanup |

@@ -17,7 +17,7 @@ export GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.test
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.test
 export STUB_LOG="$WORK/stub.log"
-unset CODESPACES DOTFILES_PRIVATE DOTFILES_FORCE GOPROXY_NETRC_HOST GITHUB_TOKEN SCAN_SECRETS_DENYLIST ZSH STUB_BREW_FAIL STUB_APT_FAIL STUB_HOMEBREW_FAIL
+unset CODESPACES DOTFILES_PRIVATE DOTFILES_FORCE GOPROXY_NETRC_HOST GITHUB_TOKEN SCAN_SECRETS_DENYLIST ZSH STUB_BREW_FAIL STUB_APT_FAIL STUB_HOMEBREW_FAIL XDG_STATE_HOME TERMINAL_IMPORT_TIMEOUT
 # Ambient git settings (and the repo a calling hook points at) must not reach the fixtures.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_GLOBAL
 mkdir -p "$HOME" "$WORK/stubs"
@@ -1492,6 +1492,177 @@ t_spaceship_incomplete_directory_is_moved_aside_and_the_theme_is_linked(){
   assert_eq "$(find "$themes" -maxdepth 1 -name 'spaceship-prompt.partial.*' | wc -l | tr -d ' ')" 1
 }
 
+# make_terminal_stubs <dir>: a macOS uname, a sleep that returns at once, a curl that writes a
+# stand-in profile, a shasum that reports $STUB_PROFILE_SHA256 (the pinned checksum unless a
+# test changes it), and open/defaults/plutil backed by files in $STUB_TERMINAL_DIR, so neither
+# the network nor the real Terminal is touched. An opened profile shows up after
+# $STUB_TERMINAL_IMPORT_DELAY more preference reads, like Terminal importing it after open has
+# returned. Downloads land in $TMPDIR, which starts empty.
+make_terminal_stubs(){
+  local bin="$1"
+  mkdir -p "$bin" "$STUB_TERMINAL_DIR"
+  printf 'Basic\n' > "$STUB_TERMINAL_DIR/profiles"
+  : > "$STUB_TERMINAL_DIR/pending"
+  export TMPDIR="$HOME/tmp"
+  mkdir -p "$TMPDIR"
+  STUB_PROFILE_SHA256="$(sed -n 's/^TERMINAL_PROFILE_SHA256="\(.*\)"$/\1/p' "$ROOT/install-themes.sh")"
+  export STUB_PROFILE_SHA256
+  printf '#!/bin/sh\necho Darwin\n' > "$bin/uname"
+  # shellcheck disable=SC2016  # $* and $STUB_LOG belong to the generated stub.
+  printf '#!/bin/sh\necho "sleep $*" >> "$STUB_LOG"\n' > "$bin/sleep"
+  cat > "$bin/curl" <<'EOF'
+#!/bin/sh
+for arg do last="$arg"; done
+echo "curl $last" >> "$STUB_LOG"
+while [ $# -gt 0 ]; do
+  if [ "$1" = -o ]; then out="$2"; fi
+  shift
+done
+printf 'stand-in profile\n' > "$out"
+EOF
+  # shellcheck disable=SC2016  # $3 and $STUB_PROFILE_SHA256 belong to the generated stub.
+  printf '#!/bin/sh\necho "$STUB_PROFILE_SHA256  $3"\n' > "$bin/shasum"
+  cat > "$bin/open" <<'EOF'
+#!/bin/sh
+echo "open $*" >> "$STUB_LOG"
+for arg do last="$arg"; done
+[ -f "$last" ] || echo "opened a missing file" >> "$STUB_LOG"
+basename "$last" .terminal >> "$STUB_TERMINAL_DIR/pending"
+echo "${STUB_TERMINAL_IMPORT_DELAY:-0}" > "$STUB_TERMINAL_DIR/delay"
+EOF
+  cat > "$bin/defaults" <<'EOF'
+#!/bin/sh
+dir="$STUB_TERMINAL_DIR"
+if [ "$1" = export ]; then
+  if [ -s "$dir/pending" ]; then
+    left="$(cat "$dir/delay")"
+    if [ "$left" -le 0 ]; then
+      cat "$dir/pending" >> "$dir/profiles"
+      : > "$dir/pending"
+    else
+      echo $((left - 1)) > "$dir/delay"
+    fi
+  fi
+  cat "$dir/profiles"
+  exit 0
+fi
+echo "defaults $*" >> "$STUB_LOG"
+for arg do last="$arg"; done
+grep -qxF "$last" "$dir/profiles" || echo "defaults written before $last was imported" >> "$STUB_LOG"
+case "$*" in *"${STUB_DEFAULTS_FAIL:-no failure}"*) exit 1 ;; esac
+EOF
+  cat > "$bin/plutil" <<'EOF'
+#!/bin/sh
+case "$1" in
+  -extract)
+    profiles="$(cat)"
+    printf '%s\n' "$profiles" | grep -qxF "${2#Window Settings.}" ;;
+  -convert) cat ;;
+  -replace)
+    for arg do last="$arg"; done
+    [ -f "$last" ] || { echo "plutil -replace on a missing file" >> "$STUB_LOG"; exit 1; }
+    echo "plutil -replace $2" >> "$STUB_LOG" ;;
+  *) exit 2 ;;
+esac
+EOF
+  chmod +x "$bin/"*
+}
+
+t_install_themes_installs_shell_themes_and_a_second_run_changes_nothing(){
+  prepare_install_home themes
+  local clone="$HOME/dotfiles" bin="$WORK/themes-linux-bin" out before
+  copy_repo "$clone"
+  mkdir -p "$bin"
+  printf '#!/bin/sh\necho Linux\n' > "$bin/uname"
+  chmod +x "$bin/uname"
+  out="$(PATH="$bin:$PATH" "$clone/install-themes.sh" 2>&1)" || { printf '%s\n' "$out"; return 1; }
+  assert_symlink "$HOME/.oh-my-zsh/custom/themes/spaceship.zsh-theme"
+  assert_contains "$out" "The Terminal profile is for macOS Terminal; skipping"
+  before="$(tree_state)"
+  PATH="$bin:$PATH" "$clone/install-themes.sh" >/dev/null 2>&1
+  assert_eq "$(tree_state)" "$before"
+}
+
+t_install_themes_customizes_the_download_waits_for_the_import_and_imports_once(){
+  prepare_install_home themes-macos
+  local clone="$HOME/dotfiles" bin="$WORK/themes-macos-bin" out key
+  copy_repo "$clone"
+  export STUB_TERMINAL_DIR="$WORK/terminal-delayed" STUB_TERMINAL_IMPORT_DELAY=3
+  make_terminal_stubs "$bin"
+  : > "$STUB_LOG"
+  out="$(PATH="$bin:$PATH" "$clone/install-themes.sh" 2>&1)" || { printf '%s\n' "$out"; return 1; }
+  assert_contains "$out" "Imported Terminal profile Solarized Light"
+  assert_eq "$(grep -c '^curl https://raw.githubusercontent.com/tomislav/osx-terminal.app-colors-solarized/[0-9a-f]\{40\}/Solarized%20Light.terminal$' "$STUB_LOG")" 1
+  for key in Font FontWidthSpacing CursorColor CursorType CursorBlink SelectionColor useOptionAsMetaKey Bell; do
+    assert_file_has "$STUB_LOG" "plutil -replace $key"
+  done
+  assert_eq "$(grep -c '^open -a Terminal .*/Solarized Light\.terminal$' "$STUB_LOG")" 1
+  awk '/^plutil -replace/ { last_replace = NR } /^open / { open = NR } END { exit !(last_replace && open && last_replace < open) }' "$STUB_LOG" \
+    || { echo "the profile was opened before it was customized"; return 1; }
+  assert_file_lacks "$STUB_LOG" "missing file"
+  assert_eq "$(grep -c '^sleep ' "$STUB_LOG")" 3
+  assert_file_has "$STUB_LOG" "Default Window Settings -string Solarized Light"
+  assert_file_has "$STUB_LOG" "Startup Window Settings -string Solarized Light"
+  assert_file_lacks "$STUB_LOG" "defaults written before"
+  assert_missing "$HOME/.local/state/dotfiles/terminal-default-pending"
+  assert_empty "$(ls -A "$TMPDIR")"
+  : > "$STUB_LOG"
+  out="$(PATH="$bin:$PATH" "$clone/install-themes.sh" 2>&1)" || { printf '%s\n' "$out"; return 1; }
+  assert_contains "$out" "Terminal profile Solarized Light is already installed"
+  assert_empty "$(cat "$STUB_LOG")"
+}
+
+t_install_themes_refuses_a_download_that_does_not_match_the_pinned_checksum(){
+  prepare_install_home themes-checksum
+  local clone="$HOME/dotfiles" bin="$WORK/themes-checksum-bin" out rc=0
+  copy_repo "$clone"
+  export STUB_TERMINAL_DIR="$WORK/terminal-checksum"
+  make_terminal_stubs "$bin"
+  : > "$STUB_LOG"
+  out="$(STUB_PROFILE_SHA256=0000 PATH="$bin:$PATH" "$clone/install-themes.sh" 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || { echo "a checksum mismatch was not reflected in the exit status"; return 1; }
+  assert_contains "$out" "does not match its pinned checksum"
+  assert_file_lacks "$STUB_LOG" "plutil -replace"
+  assert_file_lacks "$STUB_LOG" "open "
+  assert_missing "$HOME/.local/state/dotfiles/terminal-default-pending"
+  assert_empty "$(ls -A "$TMPDIR")"
+}
+
+t_install_themes_rerun_finishes_an_interrupted_default_profile_setup(){
+  prepare_install_home themes-rerun
+  local clone="$HOME/dotfiles" bin="$WORK/themes-rerun-bin" pending="$HOME/.local/state/dotfiles/terminal-default-pending" out rc=0
+  copy_repo "$clone"
+  export STUB_TERMINAL_DIR="$WORK/terminal-rerun"
+  make_terminal_stubs "$bin"
+
+  : > "$STUB_LOG"
+  out="$(TERMINAL_IMPORT_TIMEOUT=2 STUB_TERMINAL_IMPORT_DELAY=100 PATH="$bin:$PATH" "$clone/install-themes.sh" 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || { echo "an import timeout was not reflected in the exit status"; return 1; }
+  assert_contains "$out" "Terminal has not imported Solarized Light after 2s"
+  assert_file_lacks "$STUB_LOG" "Window Settings"
+  assert_exists "$pending"
+  assert_empty "$(ls -A "$TMPDIR")"
+  echo 0 > "$STUB_TERMINAL_DIR/delay"
+  out="$(PATH="$bin:$PATH" "$clone/install-themes.sh" 2>&1)" || { printf '%s\n' "$out"; return 1; }
+  assert_contains "$out" "Terminal profile Solarized Light is already installed"
+  assert_eq "$(grep -c '^open ' "$STUB_LOG")" 1
+  assert_file_has "$STUB_LOG" "Startup Window Settings -string Solarized Light"
+  assert_missing "$pending"
+
+  printf 'Basic\n' > "$STUB_TERMINAL_DIR/profiles"
+  : > "$STUB_LOG"
+  rc=0
+  out="$(STUB_DEFAULTS_FAIL="Startup Window Settings" PATH="$bin:$PATH" "$clone/install-themes.sh" 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || { echo "a failed defaults write was not reflected in the exit status"; return 1; }
+  assert_contains "$out" "Could not make Solarized Light the default Terminal profile"
+  assert_exists "$pending"
+  : > "$STUB_LOG"
+  out="$(PATH="$bin:$PATH" "$clone/install-themes.sh" 2>&1)" || { printf '%s\n' "$out"; return 1; }
+  assert_file_lacks "$STUB_LOG" "open "
+  assert_file_has "$STUB_LOG" "Startup Window Settings -string Solarized Light"
+  assert_missing "$pending"
+}
+
 t_install_neovim_missing_is_a_warning_not_an_abort(){
   use_home no-nvim
   use_helpers "$ROOT"
@@ -1598,6 +1769,10 @@ main(){
   run "apt failures warn instead of aborting" t_apt_setup_warns_instead_of_aborting_when_apt_fails
   run "partial Oh My Zsh directory is repaired" t_oh_my_zsh_partial_directory_is_repaired_keeping_custom_content
   run "incomplete Spaceship directory moved aside, theme linked" t_spaceship_incomplete_directory_is_moved_aside_and_the_theme_is_linked
+  run "theme installer installs shell themes, second run changes nothing" t_install_themes_installs_shell_themes_and_a_second_run_changes_nothing
+  run "theme installer customizes the download, waits for the import, imports once" t_install_themes_customizes_the_download_waits_for_the_import_and_imports_once
+  run "theme installer refuses a download that fails the pinned checksum" t_install_themes_refuses_a_download_that_does_not_match_the_pinned_checksum
+  run "theme installer rerun finishes an interrupted default profile setup" t_install_themes_rerun_finishes_an_interrupted_default_profile_setup
   run "missing Neovim is a warning, not an abort" t_install_neovim_missing_is_a_warning_not_an_abort
   run "a symlinked Neovim config is left alone" t_install_neovim_leaves_a_symlinked_config_alone
   printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
